@@ -12,7 +12,7 @@
 #SBATCH --output logs/job-%A_%a.out                     ### output log for running job - %A_%a for array job ID and task index (matches squeue's display)
 #SBATCH --nodes=1                               ### single node per array task
 #SBATCH --ntasks=1                              ### single task per array element
-#SBATCH --cpus-per-task=1                       ### job is single-threaded; requesting more cores wastes allocation (see Slurm serial-workload report)
+#SBATCH --cpus-per-task=2                       ### job is single-threaded; requesting more cores wastes allocation (see Slurm serial-workload report)
 
 # Note: the following 4 lines are commented out
 ##SBATCH --gpus=rtx_3090:1                      ### number of GPUs, allocating more than 1 requires IT team's permission. Example to request 3090 gpu: #SBATCH --gpus=rtx_3090:1
@@ -40,8 +40,8 @@ conda activate DeepOFDMs
 echo "Using Python at: $(which python)"
 python -c "import sys; print('Python version:', sys.version)"
 
-export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-1}
-export MKL_NUM_THREADS=${SLURM_CPUS_PER_TASK:-1}
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
 export MALLOC_TRIM_THRESHOLD_=-1
 export MALLOC_MMAP_THRESHOLD_=$((1024*1024*1024))
 

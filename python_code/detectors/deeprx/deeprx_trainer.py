@@ -11,6 +11,8 @@ from python_code.detectors.deeprx.deeprx_detector import DeepRxDetector
 from python_code.detectors.trainer import Trainer
 from python_code.utils.constants import TRAIN_PERCENTAGE, NUM_SYMB_PER_SLOT
 from python_code.utils.probs_utils import prob_to_BPSK_symbol
+from python_code.utils.parallel import (num_workers, run_tasks, task_seed_base, seeded,
+                                        state_to_numpy, load_numpy_state)
 
 Softmax = torch.nn.Softmax(dim=1)
 
@@ -155,6 +157,25 @@ class DeepRxTrainer(Trainer):
         list per UE (each UE has its own network, so its own loss history)."""
         train_loss_vect_users = [None] * n_users
         val_loss_vect_users = [None] * n_users
+        # Pooled path (utils/parallel.py): the UEs' networks are independent, so with >=2
+        # workers each UE trains in its own worker.
+        n_workers = num_workers()
+        if n_workers >= 2 and n_users >= 2:
+            seed_base = task_seed_base()
+
+            def _make_task(user):
+                def _task():
+                    tl, vl = self._train_model(model[user], tx_all[user], rx_all[user].to(DEVICE), num_bits, epochs, first_half_flag,
+                                               network_id=f"u={user}")
+                    return state_to_numpy(model[user]), tl, vl
+                return seeded(_task, seed_base + user)
+
+            results = run_tasks([_make_task(u) for u in range(n_users)], n_workers)
+            for user, (state, tl, vl) in enumerate(results):
+                load_numpy_state(model[user], state)
+                train_loss_vect_users[user] = tl
+                val_loss_vect_users[user] = vl
+            return train_loss_vect_users, val_loss_vect_users
         for user in range(n_users):
             net_id = f"u={user}"
             train_loss_vect , val_loss_vect = self._train_model(model[user], tx_all[user], rx_all[user].to(DEVICE), num_bits,epochs, first_half_flag, network_id=net_id)

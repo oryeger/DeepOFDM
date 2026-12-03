@@ -99,6 +99,18 @@ here - see config.yaml's weights_track_mode comment):
       re-encoded labels of CRC-passing slots, sgdsbp's loss (tsyn with tw, BP syndrome, bp_iters) on
       slots where both decodes fail, persistent Adam, conf.epochs, no val split (see _sgdht_update).
       Per (slot, user) with several users, like ekfht.
+  'ekfhtp' - semi-supervised: 'ekfp' + 'ekfht' in one EKF. Per group: one predict, then ekfp's
+      supervised update on each slot's DMRS pilots (before scoring - the pilots are known before
+      detection, so the group is detected with the pilot-updated weights), then, after scoring,
+      ekfht's update exactly as in 'ekfht' (CRC labels on CRC-passing (slot, user)s, BP syndrome
+      where both decodes fail, re-decode, label-only update on re-decode passes) with no second
+      predict. Sequential updates after one predict = one stacked update with block-diagonal R;
+      each source keeps its own measurement noise. Reuses the ekfp and ekfht code paths unchanged.
+  'ekfbpp' - semi-supervised, no CRC labels: 'ekfp' + 'ekfbp' in one EKF. Per group: one predict, then
+      ekfp's supervised update on each slot's DMRS pilots, then ekfbp's BP syndrome update on each
+      scored slot (no gate, no second predict), both before scoring - the group is detected with the
+      updated weights, as in ekfp and ekfbp. No re-decode (nothing in it depends on a decode). Reuses
+      the ekfp and ekfbp code paths unchanged (ekf_predict_update with do_predict=False).
   'notrack' - no adaptation at all: runs the loaded checkpoint statically,
       exactly as any other mode would if escnn_load_freeze were 'all' (see
       load_pretrained_weights). It overrides escnn_load_freeze to 'all'
@@ -249,7 +261,7 @@ _EKFI_STEP_CODES = {'ekfi': 0, 'ekfi1': 1, 'ekfi2': 2, 'ekfi3': 3, 'ekfi4': 4, '
 # every slot), 'ekfbps' update only when the BP posterior's hard decision satisfies every parity check,
 # 'ekfbpc' update only when the Sionna decode of the prior-weight LLRs passes CRC. Failed slots: predict only.
 _EKFBP_GATES = {'ekfbp': 'none', 'ekfbps': 'syndrome', 'ekfbpc': 'crc'}
-_BP_MODES = tuple(_EKFBP_GATES) + ('ekfibp', 'sgdsbp', 'ekfht', 'sgdht')   # modes that run the detached BP (bp_iters applies)
+_BP_MODES = tuple(_EKFBP_GATES) + ('ekfibp', 'sgdsbp', 'ekfht', 'sgdht', 'ekfhtp', 'ekfbpp')   # modes that run the detached BP (bp_iters applies)
 
 def _fmt_count(n: int) -> str:
     """Compact tag=value form for a large integer count: whole thousands print as e.g. '20k'/'5k'
@@ -1268,7 +1280,9 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
                                             conf.iterations, conf.epochs, False, probs_dmrs,
                                             payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB,
                                             real_bit_idx=dmrs_real_bit_idx)
-        elif weights_track_mode == 'ekfp':
+        elif weights_track_mode in ('ekfp', 'ekfhtp', 'ekfbpp'):
+            # ekfhtp: this call is also its group's predict; the ekfht update after scoring skips its own.
+            # ekfbpp: likewise, the ekfbp syndrome update right after it skips its own.
             # EKF counterpart of sgdbce: the same DMRS labels/input/prior (same builder), but one EKF
             # predict for the group + one supervised update per slot, each measuring that slot's own
             # DMRS occasions (rx_dmrs rows are slot-major, len(_DMRS_SYMBOL_LOCAL_IDX) per slot - see
@@ -1282,6 +1296,14 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
                                                          payload_symbols_per_slot=len(_DMRS_SYMBOL_LOCAL_IDX),
                                                          ekfi_step=0, log_suffix=" src=DMRS",
                                                          real_bit_idx=dmrs_real_bit_idx)
+            if weights_track_mode == 'ekfbpp':
+                # ekfbp's update (BP syndrome, no gate) on the scored slots, same call as the 'ekfbp' branch
+                # above, linearized at the pilot-updated weights. No second predict.
+                escnn_trainer.ekf_predict_update(rx_real_t, num_bits_pilot, n_users, conf.iterations, probs_for_aug,
+                                                  payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB,
+                                                  tx_ref=torch.from_numpy(tx_bits.astype(np.float32)),
+                                                  use_bp=True, crc_check_fn=_crc_check_fn,
+                                                  bp_gate=_EKFBP_GATES['ekfbp'], do_predict=False)
         elif weights_track_mode == 'ekfit':
             # Genie reference for ekfht: one predict, then one supervised update per scored slot with that
             # slot's own true bits (R0 agreement, linearized at the predicted weights) - before scoring,
@@ -1419,7 +1441,7 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
                                                      payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB,
                                                      ekfi_step=0, log_suffix=" src=TRUE", do_predict=False)
 
-    if weights_track_mode in ('ekfcrc', 'ekfht', 'sgdht'):
+    if weights_track_mode in ('ekfcrc', 'ekfht', 'sgdht', 'ekfhtp'):
         # Causal: this group was scored above with the prior weights; the update only affects later groups.
         if weights_track_mode == 'sgdht':
             _sgdht_update(escnn_trainer, codec, rx_real_t, probs_for_aug, tx_bits,
@@ -1429,10 +1451,10 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
             _ekfcrc_update(escnn_trainer, codec, rx_real_t, probs_for_aug, tx_bits,
                            escnn_decoded_slots, escnn_fail_slots, lmmse_decoded_slots, lmmse_fail_slots,
                            num_bits_pilot, n_users, num_res, ldpc_n, group_idx,
-                           hybrid=(weights_track_mode == 'ekfht'),
-                           do_predict=False)   # predict already ran before scoring (ekf_predict_only)
+                           hybrid=(weights_track_mode in ('ekfht', 'ekfhtp')),
+                           do_predict=False)   # predict already ran before scoring (ekf_predict_only; ekfhtp: the DMRS update)
 
-        if weights_track_mode in ('ekfht', 'sgdht'):
+        if weights_track_mode in ('ekfht', 'sgdht', 'ekfhtp'):
             _rd_tag = weights_track_mode
             # Re-decode (always on for ekfht and sgdht): one detection <-> adaptation iteration on the slots/users where BOTH
             # decoders failed (the receiver has no correct block for them). The hybrid update above
@@ -1590,7 +1612,7 @@ def main():
     # file again ('ekf' mode doesn't use it at all - ekf_predict_update never reads
     # conf.training_loss - so any value is fine there).
     weights_track_mode = getattr(conf, 'weights_track_mode', 'ekf')
-    _MODE_CHOICES = ('ekf', 'ekfbp', 'ekfbps', 'ekfbpc', 'ekfcrc', 'ekfht', 'ekfi', 'ekfit', 'ekfis', 'ekfp', 'sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdht', 'notrack') + tuple(
+    _MODE_CHOICES = ('ekf', 'ekfbp', 'ekfbps', 'ekfbpc', 'ekfcrc', 'ekfht', 'ekfhtp', 'ekfbpp', 'ekfi', 'ekfit', 'ekfis', 'ekfp', 'sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdht', 'notrack') + tuple(
         m for m in _EKFI_STEP_CODES if m != 'ekfi')  # DEBUG-LADDER: R1..R6, R4s, R4m
     if weights_track_mode not in _MODE_CHOICES:
         raise ValueError(f"weights_track_mode={weights_track_mode!r} not in {_MODE_CHOICES}.")
@@ -1720,6 +1742,15 @@ def main():
         # No commas (see above).
         calib_note = (", training directly on scored slots (CRC pass on ESCNN or LMMSE: ekfi measurement "
                       "on the re-encoded bits; CRC fail on both: ekfbp's BP syndrome measurement)")
+    elif weights_track_mode == 'ekfhtp':
+        # No commas (see above).
+        calib_note = (", training directly on DMRS pilots before scoring and on scored slots after it "
+                      "(CRC pass on ESCNN or LMMSE: ekfi measurement on the re-encoded bits; CRC fail on both: "
+                      "ekfbp's BP syndrome measurement; then re-decode)")
+    elif weights_track_mode == 'ekfbpp':
+        # No commas (see above).
+        calib_note = (", training directly on DMRS pilots and on scored slots before scoring "
+                      "(supervised EKF on the QPSK pilot bits then ekfbp's BP syndrome measurement)")
     elif weights_track_mode == 'sgdht':
         # No commas (see above).
         calib_note = (", training directly on scored slots (CRC pass on ESCNN or LMMSE: BCE on the re-encoded "

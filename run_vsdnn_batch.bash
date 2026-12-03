@@ -33,14 +33,14 @@ echo -e "Running job with value parameter: " $my_value "\n\n"
 
 ### Start your code below ####
 source ~/miniconda3/etc/profile.d/conda.sh
-conda activate /home/egero/miniconda3/envs/DeepOFDMs
+conda activate DeepOFDMs
 echo "Using Python at: $(which python)"
 python -c "import sys; print('Python version:', sys.version)"
 
 
 #jupyter lab					### this command executes jupyter lab – replace with your own command
 #python -u DCD_MUSIC/main.py -s 0 -n 15 -ft near -mt SubspaceNet -to angle,range -ss 4096 -ttr 0 -m 3 -sn coherent -snap 100 -eta $my_value -w -t
-cd /home/egero/Projects/DeepOFDM
+cd "$HOME/Projects/DeepOFDM"
 python -m python_code.evaluate --config config_files/$config_file
 
 

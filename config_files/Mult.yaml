@@ -13,7 +13,7 @@ cfo: 0
 cfo_drift: 0 # 0.75
 clip_percentage_in_tx: 100
 iqmm_gain: 0 # in dB
-iqmm_phase: 0 # in degrees
+iqmm_phase: 0 # in radians (5 deg = 0.0872665)
 epochs: 150
 iterations: 1
 pilot_size: 20000
@@ -37,6 +37,7 @@ override_noise_var: False
 make_64QAM_16QAM_percentage: 0
 increase_prime_modulation: False
 sphere_64qam_mode: '1245'  # Which 4 bits the sphere decoder handles: '0235', '0134', or '1245'
+sphere_full_64qam: False  # 64QAM only. False: increase_prime_modulation=0 -> CBSD (RBSD + classical max-log completion of the 2 dropped bits, detectors/sphere/cbsd.py), =1 -> RBSD. True: increase_prime_modulation=0 -> full 64QAM sphere (old behavior)
 
 use_data_as_pilots: False
 plot_only_last_iteration: False

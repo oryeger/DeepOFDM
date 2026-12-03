@@ -44,6 +44,7 @@ from python_code.detectors.sphere.sphere_16qam_evenbits import Sphere16qamEvenbi
 from python_code.detectors.sphere.sphere_64qam_0235 import Sphere64qam0235
 from python_code.detectors.sphere.sphere_64QAM_0134 import Sphere64qam0134
 from python_code.detectors.sphere.sphere_64QAM_1245 import Sphere64qam1245
+from python_code.detectors.sphere.cbsd import CBSD64qam
 from python_code.detectors.sphere.sphere_256qam_fourbits import Sphere256qamFourbits
 from python_code.detectors.lmmse.lmmse_equalizer import LmmseEqualize, LmmseDemod, ChannelEstimate, LMMSE_MAXLOG_LLR_SCALE
 
@@ -1403,7 +1404,8 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                     # Full-size llr_out (zeros in skipped region, filled below with actual values for the rest)
                     llr_out = np.zeros((rx_c.shape[0] * num_bits_pilot, n_users))
 
-                    if (not(conf.increase_prime_modulation) or (conf.which_augment == 'AUGMENT_LMMSE') or (num_bits_pilot == 2)) and conf.make_64QAM_16QAM_percentage != 50:
+                    if (not(conf.increase_prime_modulation) or (conf.which_augment == 'AUGMENT_LMMSE') or (num_bits_pilot == 2)) and conf.make_64QAM_16QAM_percentage != 50 \
+                            and not (num_bits_pilot == 6 and not getattr(conf, 'sphere_full_64qam', False)):
                         # Standard sphere decoder - all bits
                         sphere_llr, detected_word_sphere_for_aug[pilot_first_half_bits:, :, re] = SphereDecoder(
                             H, sphere_rx, noise_var, conf.sphere_radius
@@ -1461,6 +1463,14 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                                 llr_out_sub[i6_base + bit_idx, :] = llr_out_4bits[i4_base + j, :]
                                 hard_out_sub[i6_base + bit_idx, :] = hard_bits_4[i4_base + j, :]
 
+                        if (not(conf.increase_prime_modulation) or (conf.which_augment == 'AUGMENT_LMMSE')) and conf.make_64QAM_16QAM_percentage != 50:
+                            # 64QAM cases that used the full sphere before sphere_full_64qam (which is False here):
+                            # CBSD = RBSD's 4 LLRs above, unchanged, plus classical max-log completion
+                            # of the 2 dropped bits (detectors/sphere/cbsd.py)
+                            llr_out_sub, hard_out_sub, _, _ = CBSD64qam(
+                                H, sphere_rx, noise_var_f, conf.sphere_radius, mode=mode_64,
+                                rbsd_out=(llr_out_4bits, hard_bits_4)
+                            )
                         llr_out[pilot_first_half_bits:, :] = llr_out_sub
                         detected_word_sphere_for_aug[pilot_first_half_bits:, :, re] = hard_out_sub
                     elif num_bits_pilot == 8:

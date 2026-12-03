@@ -40,7 +40,7 @@ _LOGNAME = re.compile(r'job-(\d+)(?:_(\d+))?\.out$')
 # python_code/utils/ -> repo root -> logs (same resolution as running_jobs_archive's archive dir)
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 DEFAULT_LOGS = os.path.join(_REPO_ROOT, 'logs')
-FALLBACK_LOGS = '/home/egero/Projects/DeepOFDM/logs'
+FALLBACK_LOGS = os.path.expanduser('~/Projects/DeepOFDM/logs')
 
 
 def running_tasks(user):

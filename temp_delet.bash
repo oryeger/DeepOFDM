@@ -1,6 +1,6 @@
 #!/bin/bash
 
-BASE="/home/egero/Projects/DeepOFDM"
+BASE="$HOME/Projects/DeepOFDM"
 
 rm -f $BASE/python_code/TDL_A_16QAM.yaml
 rm -f $BASE/python_code/TLD_channel.py

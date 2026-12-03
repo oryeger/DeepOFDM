@@ -244,6 +244,13 @@ Tracking modes (`weights_track_mode`):
 | `ekfp` | EKF with one labeled update per slot on its DMRS pilots. DMRS is always QPSK, so at higher modulations only 2 bits per symbol have labels. This is the pilot-labeled baseline of Gusakov et al. (IEEE TSP 2026). |
 | `sgdbce` | SGD with BCE on the group's DMRS pilots. |
 
+**Semi-supervised** (DMRS pilot labels combined with a label-free source, in one EKF with one predict per group):
+
+| Mode | Description |
+|---|---|
+| `ekfhtp` | `ekfp` + `ekfht`. The DMRS pilot update runs before scoring. The `ekfht` update (CRC labels, BP syndrome, re-decode) runs after it. |
+| `ekfbpp` | `ekfp` + `ekfbp`. The DMRS pilot update, then the BP syndrome update on every scored slot, both before scoring. No CRC labels and no re-decode. |
+
 **Labeled, genie** (ground-truth bits, references only):
 
 | Mode | Description |
@@ -290,8 +297,8 @@ conda install pandas
 conda install pyyaml
 conda install python-dateutil
 conda install conda-forge::libllvm12
-ln -s /home/egero/miniconda3/envs/DeepOFDMs/lib/libLLVM-12.so /home/egero/miniconda3/envs/DeepOFDMs/lib/libLLVM.so
-export DRJIT_LIBLLVM_PATH=/home/egero/miniconda3/envs/DeepOFDMs/lib/libLLVM.so
+ln -s $HOME/miniconda3/envs/DeepOFDMs/lib/libLLVM-12.so $HOME/miniconda3/envs/DeepOFDMs/lib/libLLVM.so
+export DRJIT_LIBLLVM_PATH=$HOME/miniconda3/envs/DeepOFDMs/lib/libLLVM.so
 ```
 
 Windows:

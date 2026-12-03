@@ -36,7 +36,7 @@ echo -e "Running job with value parameter: " $my_value "\n\n"
 
 ### Start your code below ####
 source ~/miniconda3/etc/profile.d/conda.sh
-conda activate /home/egero/miniconda3/envs/DeepOFDMs
+conda activate DeepOFDMs
 echo "Using Python at: $(which python)"
 python -c "import sys; print('Python version:', sys.version)"
 
@@ -47,16 +47,39 @@ export MALLOC_MMAP_THRESHOLD_=$((1024*1024*1024))
 
 #jupyter lab                                    ### this command executes jupyter lab – replace with your own command
 #python -u DCD_MUSIC/main.py -s 0 -n 15 -ft near -mt SubspaceNet -to angle,range -ss 4096 -ttr 0 -m 3 -sn coherent -snap 100 -eta $my_value -w -t
-cd /home/egero/Projects/DeepOFDM
-# default (no flag, or --train): evaluate; --track: ekf; --drift: run_multiple_eval
-if [[ "$1" == "--drift" ]]; then
-  /usr/bin/time -v python -m python_code.run_multiple_eval --config config_files/$config_file
-elif [[ "$1" == "--track" ]]; then
-  /usr/bin/time -v python -m python_code.ekf --config config_files/$config_file
-elif [[ -z "$1" || "$1" == "--train" ]]; then
-  /usr/bin/time -v python -m python_code.evaluate --config config_files/$config_file
+cd "$HOME/Projects/DeepOFDM"
+# default (no flag): evaluate, OR ekf automatically when the config has a non-empty load_escnn_weights_tag
+# explicit flags always win: --train: evaluate; --track: ekf; --drift: run_multiple_eval
+config_path="config_files/$config_file"
+if [[ ! -f "$config_path" ]]; then
+  echo "ERROR: config file not found: $config_path" >&2
+  exit 1
+fi
+weights_tag=$(grep -m1 -E '^[[:space:]]*load_escnn_weights_tag[[:space:]]*:' "$config_path" \
+  | sed -E "s/^[^:]*:[[:space:]]*//; s/[[:space:]]+#.*$//; s/[[:space:]]+$//; s/^['\"]//; s/['\"]$//")
+if [[ "$weights_tag" == "null" || "$weights_tag" == "None" || "$weights_tag" == "~" ]]; then
+  weights_tag=""
+fi
+
+mode="$1"
+if [[ -z "$mode" ]]; then
+  if [[ -n "$weights_tag" ]]; then
+    mode="--track"
+    echo "load_escnn_weights_tag='$weights_tag' -> running EKF (--track) automatically"
+  else
+    mode="--train"
+    echo "load_escnn_weights_tag is empty -> running evaluate"
+  fi
+fi
+
+if [[ "$mode" == "--drift" ]]; then
+  /usr/bin/time -v python -m python_code.run_multiple_eval --config "$config_path"
+elif [[ "$mode" == "--track" ]]; then
+  /usr/bin/time -v python -m python_code.ekf --config "$config_path"
+elif [[ "$mode" == "--train" ]]; then
+  /usr/bin/time -v python -m python_code.evaluate --config "$config_path"
 else
-  echo "ERROR: unknown option '$1' (use --track, --drift, --train or nothing)" >&2
+  echo "ERROR: unknown option '$mode' (use --track, --drift, --train or nothing)" >&2
   exit 1
 fi
 

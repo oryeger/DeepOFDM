@@ -509,7 +509,7 @@ class ESCNNTrainer(Trainer):
     def ekf_predict_update(self, rx_real: torch.Tensor, num_bits: int, n_users: int, iterations: int,
                             probs_in: torch.Tensor = None, payload_symbols_per_slot: int = NUM_SYMB_PER_SLOT,
                             tx_ref: torch.Tensor = None, use_bp: bool = False, crc_check_fn=None,
-                            bp_gate: str = 'none'):
+                            bp_gate: str = 'none', do_predict: bool = True):
         """Unsupervised, syndrome-driven test-time adaptation: for every (user, iteration)
         network, whatever escnn_load_freeze leaves unfrozen gets one EKF predict+update per
         *slot* (one TB/LDPC codeword each) from that slot's soft-syndrome measurement (no
@@ -526,7 +526,11 @@ class ESCNNTrainer(Trainer):
         tx_ref (diagnostic only): the same slots' true bits, (symbols*qm, n_users, num_res), llr > 0
         <=> bit 1. When given and logging is on, each update also computes the step those true bits
         would have produced (ekfi's agreement measurement, same prior) and logs cos_true, its
-        cosine similarity with the applied syndrome step. Never applied; doubles the per-slot cost."""
+        cosine similarity with the applied syndrome step. Never applied; doubles the per-slot cost.
+
+        do_predict=False skips this call's predict() - for a second update pass on the same group after
+        another update already ran its predict (ekf.py's 'ekfbpp': the DMRS update, then this one), the
+        same convention as ekf_predict_update_supervised."""
         iterations = ESCNN_ITERATIONS  # ESCNN ignores conf.iterations (see ESCNN_ITERATIONS)
         helper = self._get_syndrome_helper(tag='ekf', payload_symbols_per_slot=payload_symbols_per_slot)
         if helper is None:
@@ -638,7 +642,8 @@ class ESCNNTrainer(Trainer):
                 slots_per_predict = max(1, int(getattr(conf, 'slots_per_group', 1)))
                 for group_start in range(0, num_slots, slots_per_predict):
                     group_end = min(group_start + slots_per_predict, num_slots)
-                    tracker.predict()
+                    if do_predict:
+                        tracker.predict()
                     for s in range(group_start, group_end):
                         rx_slot = rx_prob[s * payload_symbols_per_slot:(s + 1) * payload_symbols_per_slot]
 

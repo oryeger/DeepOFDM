@@ -134,7 +134,8 @@ class SEDChannel:
 
 
         if iqmm_gain!=0 or iqmm_phase!=0:
-            st_full = apply_iq_mismatch(st_full, iqmm_gain, iqmm_phase)
+            # LO at the band center so the image of RE k lands on RE num_res-1-k (see apply_iq_mismatch)
+            st_full = apply_iq_mismatch(st_full, iqmm_gain, iqmm_phase, center_bin=(num_res - 1) / 2)
 
         if tdl_channel and td_in_rx:
             if conf.channel_model[0] in ('A', 'B', 'C'):

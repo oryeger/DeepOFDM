@@ -85,6 +85,8 @@ weights_track_mode_vals=(
 #  'ekfcrc'
 #   'ekfht'
   'ekfp'
+#  'ekfhtp'
+#  'ekfbpp'
 #  'sgdbcei'
 #  'sgdsbp'
 #  'sgdht'

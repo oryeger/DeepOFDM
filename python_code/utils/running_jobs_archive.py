@@ -3,7 +3,7 @@
 
 Usage (on the cluster):
     ./running_jobs_archive.py
-    ./running_jobs_archive.py --user egero --archive /home/egero/Projects/DeepOFDM/config_files/archive
+    ./running_jobs_archive.py --user $USER --archive ~/Projects/DeepOFDM/config_files/archive
 
 Takes the job IDs from `squeue -u <user> -h -r -o "%F %T"` (array parent ID + task state;
 -r expands pending array ranges like 23349678_[10-305] into one line per task, so the
@@ -34,7 +34,7 @@ from collections import Counter, defaultdict
 # python_code/utils/ -> repo root -> config_files/archive
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 DEFAULT_ARCHIVE = os.path.join(_REPO_ROOT, 'config_files', 'archive')
-FALLBACK_ARCHIVE = '/home/egero/Projects/DeepOFDM/config_files/archive'
+FALLBACK_ARCHIVE = os.path.expanduser('~/Projects/DeepOFDM/config_files/archive')
 
 # <ts>_make_<cur_str>[_job<ID>...] - ts is make_multiple_tests.bash's `date +%Y%m%d_%H%M`,
 # the _job<ID> suffixes are appended by record_job_id.bash

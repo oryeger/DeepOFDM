@@ -34,6 +34,29 @@ _PERSIST_ADAM_BETAS = (0.0, 0.99)
 ESCNN_ITERATIONS = 1
 
 
+def _ekfdbg_line(stats: dict, prefix: str) -> str:
+    """DEBUG-STATE: one '[ekfdbg]' line from EkfParamTracker.update()'s stats['dbg'] - kept separate
+    from the [ekf]/[ekfi] lines so plot_drift_log.py's regexes on those lines are untouched.
+    p_post_prev_std / p_prior_std / p_post_std: sqrt(mean diag P) before predict, after predict,
+    after update. pull_rms: AR(1) pull toward the pretrained weights. drift_rms: |theta - theta_pre|.
+    Rows with p<0 are 'wrong' (for a label measurement: wrong-sign bits). floored_*: fraction of rows
+    whose R sits at r_floor. w_*: mean |H_i|/R_i. dth_wrong/dth_right: RMS of the step the wrong /
+    correct rows contribute. *_after: the same measurement at the updated weights."""
+    d = stats.get('dbg') or {}
+    if not d:
+        return ""
+    f = lambda k, fmt='.3e': format(d.get(k, float('nan')), fmt)
+    return (f"[ekfdbg] {prefix} P_std(post_prev/prior/post)={f('p_post_prev_std')}/{f('p_prior_std')}/{f('p_post_std')}"
+            f" pull_rms={f('pull_rms')} drift_rms={f('drift_rms')}"
+            f" n_wrong={d.get('n_wrong', -1)} floored(wrong/right)={f('floored_wrong', '.3f')}/{f('floored_right', '.3f')}"
+            f" wrong_|p|>0.995={f('wrong_absp_gt_0p995', '.3f')}"
+            f" H_norm(wrong/right)={f('H_norm_wrong')}/{f('H_norm_right')}"
+            f" w(wrong/right)={f('w_wrong')}/{f('w_right')}"
+            f" dth_rms(wrong/right)={f('dth_wrong_rms')}/{f('dth_right_rms')}"
+            f" frac_sat_after={f('frac_sat_after', '.3f')} mean_p_after={f('mean_p_after', '.3f')}"
+            f" still_wrong={f('still_wrong', '.3f')} newly_wrong={f('newly_wrong', '.4f')}")
+
+
 class ESCNNTrainer(Trainer):
 
     def __init__(self, num_bits: int, n_users: int, n_ants: int):
@@ -716,6 +739,7 @@ class ESCNNTrainer(Trainer):
                                   f"checks={stats['num_checks']} mean_hard_sat={stats['mean_hard_sat']:.3f} "
                                   f"mean_p={stats['mean_p']:.3f} dtheta_rms={stats['dtheta_rms']:.3e}{cos_txt}{bp_diag}",
                                   flush=True)
+                            print(_ekfdbg_line(stats, f"user={user} it={i} slot={s + 1}/{num_slots}"), flush=True)
 
                 with torch.no_grad():
                     output, _ = net(rx_prob)
@@ -997,6 +1021,17 @@ class ESCNNTrainer(Trainer):
                             _L0 = _llr0.squeeze(-1).reshape(-1)
                             _sg = sign_dslot.reshape(-1)
                             diag_txt = f" tx_wrong={((_L0 > 0) != (_sg > 0)).float().mean().item():.4f}"
+                            # DEBUG-STATE: |L| of the wrong / correct bits at the prior weights. |L|>2.07 is
+                            # where R hits r_floor=0.4 (1 - tanh^2(L/2) < 0.4) for a bit row.
+                            _wr = (_L0 > 0) != (_sg > 0)
+                            _aL = _L0.abs()
+                            if bool(_wr.any()):
+                                _aw = _aL[_wr]
+                                diag_txt += (f" wrong|L|(mean/med/max)={_aw.mean().item():.2f}/{_aw.median().item():.2f}"
+                                             f"/{_aw.max().item():.1f} wrong|L|>2={(_aw > 2).float().mean().item():.3f}"
+                                             f" wrong|L|>10={(_aw > 10).float().mean().item():.3f}")
+                            if bool((~_wr).any()):
+                                diag_txt += f" right|L|_mean={_aL[~_wr].mean().item():.2f}"
                             if helper is not None:
                                 _L0n = _L0[:helper.n].clamp(-30.0, 30.0).reshape(1, -1)
                                 _t0 = torch.tanh(helper.map_to_mother(_L0n).clamp(-30.0, 30.0) / 2.0)
@@ -1030,6 +1065,7 @@ class ESCNNTrainer(Trainer):
                               f"mean_agree={stats['mean_p']:.3f} dtheta_rms={stats['dtheta_rms']:.3e}"
                               f"{cos_txt}{diag_txt}" + (f" step=R{slot_label}" if slot_step else "") + sfx,
                               flush=True)
+                        print(_ekfdbg_line(stats, f"user={user} it={i} calib slot={s + 1}/{num_slots}"), flush=True)
 
                 with torch.no_grad():
                     output, _ = net(rx_prob)

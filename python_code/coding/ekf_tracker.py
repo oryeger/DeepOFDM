@@ -70,6 +70,11 @@ class EkfParamTracker:
         self.theta = theta0.clone()
         self.P = (float(sigma_p0) ** 2) * torch.eye(self.d, device=device, dtype=dtype)
 
+        # DEBUG-STATE: which parameters are tracked, and the filter constants.
+        print(f"[ekfdbg] tracker init: d={self.d} dynamics={self.dynamics} alpha={self.alpha} "
+              f"sigma_p0={float(sigma_p0)} sigma_q={float(sigma_q)} r_floor={self.r_floor} r_scale={self.r_scale} "
+              f"params=" + ",".join(f"{n}:{k}" for n, k in zip(self.param_names, self.numels)), flush=True)
+
         if self.d > _DENSE_STATE_WARN_DIM:
             print(f"[ekf] WARNING: tracked state dim d={self.d} - dense P is O(d^2) memory/compute "
                   f"per block. Consider a narrower escnn_load_freeze scope if this is too slow.",
@@ -109,6 +114,11 @@ class EkfParamTracker:
     def predict(self):
         """theta_{i|i-1} = f(theta_{i-1|i-1}),  P_{i|i-1} = alpha^2 P_{i-1|i-1} + Q."""
         a = self.alpha
+        # DEBUG-STATE: state-evolution diagnostics, read by update()'s stats (no effect on the filter).
+        with torch.no_grad():
+            self._dbg_pdiag_post_prev = float(self.P.diagonal().mean())   # P_{i-1|i-1} mean diag
+            self._dbg_pull_rms = float(((1.0 - a) * (self.theta - self.theta_pretrained)).norm()
+                                       / math.sqrt(self.d)) if a != 1.0 else 0.0
         if a != 1.0:
             self.theta = a * self.theta + (1.0 - a) * self.theta_pretrained
             self.P.mul_(a * a)
@@ -116,7 +126,7 @@ class EkfParamTracker:
 
     def _step(self, measurement_fn: Callable[[Dict[str, torch.Tensor]], torch.Tensor]):
         """Kalman step for measurement_fn at the current prior (theta, P), without applying it.
-        Returns (dtheta, K, S, Kt, p_hat), or None when measurement_fn returns nothing."""
+        Returns (dtheta, K, S, Kt, p_hat, H, dy), or None when measurement_fn returns nothing."""
         def h(theta):
             p = measurement_fn(self._split(theta))
             return p, p
@@ -130,7 +140,7 @@ class EkfParamTracker:
         HP = H @ self.P                       # (M, d)
         Kt = torch.linalg.solve(S, HP)        # (M, d) = S^-1 H P
         K = Kt.T                              # (d, M)
-        return K @ dy, K, S, Kt, p_hat
+        return K @ dy, K, S, Kt, p_hat, H, dy
 
     def update(self, measurement_fn: Callable[[Dict[str, torch.Tensor]], torch.Tensor],
                reference_fn: Callable[[Dict[str, torch.Tensor]], torch.Tensor] = None) -> dict:
@@ -150,17 +160,59 @@ class EkfParamTracker:
         step = self._step(measurement_fn)
         if step is None:
             return {'skipped': True}
-        dtheta, K, S, Kt, p_hat = step
+        dtheta, K, S, Kt, p_hat, H, dy = step
         cos_ref = None
         if reference_fn is not None:
             ref = self._step(reference_fn)
             if ref is not None:
                 cos_ref = float(torch.nn.functional.cosine_similarity(dtheta, ref[0], dim=0, eps=1e-12))
 
+        # DEBUG-STATE: diagnostics of this update, all computed at the prior (no effect on the filter).
+        # Rows with p_hat < 0 are "wrong" rows (for a label measurement: wrong-sign bits). dth_wrong /
+        # dth_right split the applied step into what the wrong / correct rows contribute (K is linear
+        # in dy, so dtheta = dth_wrong + dth_right exactly). w = |H_i| / R_i is the per-row weight in the
+        # information H^T R^-1 H - it shows whether R's floor leaves confident rows with ~0 weight.
+        sqd = math.sqrt(self.d)
+        with torch.no_grad():
+            ph, Hd, dyd = p_hat.detach(), H.detach(), dy.detach()
+            wrong = ph < 0
+            R_vec = self.r_scale * (1.0 - ph ** 2).clamp(min=self.r_floor)
+            floored = (1.0 - ph ** 2) < self.r_floor
+            hn = Hd.norm(dim=1)
+            w_row = hn / R_vec
+            dth_wrong = K[:, wrong] @ dyd[wrong]
+            dth_right = K[:, ~wrong] @ dyd[~wrong]
+
+            def _m(x, sel):
+                return float(x[sel].mean()) if bool(sel.any()) else float('nan')
+            dbg = {
+                'p_prior_std': math.sqrt(float(self.P.diagonal().mean())),
+                'p_post_prev_std': math.sqrt(getattr(self, '_dbg_pdiag_post_prev', float('nan'))),
+                'pull_rms': getattr(self, '_dbg_pull_rms', float('nan')),
+                'n_wrong': int(wrong.sum()),
+                'floored_wrong': _m(floored.float(), wrong),
+                'floored_right': _m(floored.float(), ~wrong),
+                'wrong_absp_gt_0p995': _m((ph.abs() > 0.995).float(), wrong),   # |L| > ~6 for a bit row
+                'H_norm_wrong': _m(hn, wrong), 'H_norm_right': _m(hn, ~wrong),
+                'w_wrong': _m(w_row, wrong), 'w_right': _m(w_row, ~wrong),
+                'dth_wrong_rms': float(dth_wrong.norm() / sqd), 'dth_right_rms': float(dth_right.norm() / sqd),
+            }
+
         self.theta = self.theta + dtheta
         self.P = self.P - K @ S @ Kt
         self.P = 0.5 * (self.P + self.P.T)    # guard against float asymmetry drift
         self._write_back()
+
+        # DEBUG-STATE: posterior P, drift from the pretrained checkpoint, and the same measurement
+        # re-evaluated at the updated theta (did one step fix the rows it was given?).
+        with torch.no_grad():
+            dbg['p_post_std'] = math.sqrt(float(self.P.diagonal().mean()))
+            dbg['drift_rms'] = float((self.theta - self.theta_pretrained).norm() / sqd)
+            p_after = measurement_fn(self._split(self.theta)).detach()
+            dbg['frac_sat_after'] = float((p_after > 0).float().mean()) if p_after.numel() else float('nan')
+            dbg['mean_p_after'] = float(p_after.mean()) if p_after.numel() else float('nan')
+            dbg['still_wrong'] = _m((p_after < 0).float(), wrong)   # of the prior-wrong rows
+            dbg['newly_wrong'] = _m((p_after < 0).float(), ~wrong)  # of the prior-correct rows
 
         return {'skipped': False, 'num_checks': int(p_hat.numel()),
                 'mean_hard_sat': float((p_hat > 0).float().mean()),
@@ -173,4 +225,4 @@ class EkfParamTracker:
                 # per-weight scale as sigma_q / sigma_p0 (and an SGD learning rate), so a collapse
                 # toward 0 means the filter has effectively stopped updating.
                 'dtheta_rms': float(dtheta.norm() / math.sqrt(self.d)),
-                'cos_ref': cos_ref}
+                'cos_ref': cos_ref, 'dbg': dbg}

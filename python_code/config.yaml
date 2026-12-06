@@ -38,6 +38,7 @@ make_64QAM_16QAM_percentage: 0
 increase_prime_modulation: False
 sphere_64qam_mode: '1245'  # Which 4 bits the sphere decoder handles: '0235', '0134', or '1245'
 sphere_full_64qam: False  # 64QAM only. False: increase_prime_modulation=0 -> CBSD (RBSD + classical max-log completion of the 2 dropped bits, detectors/sphere/cbsd.py), =1 -> RBSD. True: increase_prime_modulation=0 -> full 64QAM sphere (old behavior)
+sphere_fast: False  # CBSD only (64QAM, increase_prime_modulation=0). True: reduced RBSD search - Babai-seeded radius (sphere_radius ignored), 1 attempt, <=4 cands/level, <=256 leaves, missing counter-hypothesis -> clipped LLR (+-8) instead of brute force. Faster, worse performance
 
 use_data_as_pilots: False
 plot_only_last_iteration: False

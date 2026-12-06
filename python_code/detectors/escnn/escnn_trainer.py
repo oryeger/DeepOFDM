@@ -21,8 +21,6 @@ from python_code.utils.constants import SHOW_ALL_ITERATIONS
 from python_code.utils.probs_utils import ensure_tensor_iterable
 from python_code.utils.probs_utils import pilot_third_bit_mask
 from python_code.utils.probs_utils import relevant_indices
-from python_code.utils.parallel import (num_workers, run_tasks, task_seed_base, seeded,
-                                        state_to_numpy, load_numpy_state)
 
 Softmax = torch.nn.Softmax(dim=1)
 
@@ -429,36 +427,6 @@ class ESCNNTrainer(Trainer):
         loss lists). None = every UE."""
         train_loss_vect_users = [[] for _ in range(n_users)]
         val_loss_vect_users = [[] for _ in range(n_users)]
-        # Pooled path (utils/parallel.py): the UEs' networks are independent, so with >=2
-        # workers each UE trains in its own worker. evaluate.py's calls only: ekf.py's
-        # streaming calls (non-default payload_symbols_per_slot) and persist_optimizer keep
-        # trainer state across calls (optimizer cache), which a worker could not hand back.
-        user_list = list(range(n_users) if users is None else users)
-        n_workers = num_workers()
-        if (n_workers >= 2 and len(user_list) >= 2
-                and payload_symbols_per_slot == NUM_SYMB_PER_SLOT
-                and not getattr(self, 'persist_optimizer', False)):
-            seed_base = task_seed_base()
-
-            def _make_task(user):
-                def _task():
-                    tl, vl = self._train_model(model[user][i], tx_all[user], rx_prob_all[user].to(DEVICE), num_bits, epochs, first_half_flag, stage,
-                                               network_id=f"u={user} it={i}",
-                                               payload_symbols_per_slot=payload_symbols_per_slot,
-                                               real_bit_idx=real_bit_idx)
-                    return state_to_numpy(model[user][i]), tl, vl
-                return seeded(_task, seed_base + user)
-
-            results = run_tasks([_make_task(u) for u in user_list], n_workers)
-            for user, (state, tl, vl) in zip(user_list, results):
-                load_numpy_state(model[user][i], state)
-                # mirror _train_model's own set_stage on the parent's copy (requires_grad
-                # flags and .stage are not part of the state_dict)
-                if isinstance(model[user][i], ESCNNDetector):
-                    model[user][i].set_stage(stage)
-                train_loss_vect_users[user] = tl
-                val_loss_vect_users[user] = vl
-            return train_loss_vect_users, val_loss_vect_users
         for user in (range(n_users) if users is None else users):
             net_id = f"u={user} it={i}"
             train_loss_vect , val_loss_vect = self._train_model(model[user][i], tx_all[user], rx_prob_all[user].to(DEVICE), num_bits, epochs, first_half_flag, stage, network_id=net_id,

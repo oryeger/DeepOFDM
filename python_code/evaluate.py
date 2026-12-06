@@ -44,9 +44,8 @@ from python_code.detectors.sphere.sphere_16qam_evenbits import Sphere16qamEvenbi
 from python_code.detectors.sphere.sphere_64qam_0235 import Sphere64qam0235
 from python_code.detectors.sphere.sphere_64QAM_0134 import Sphere64qam0134
 from python_code.detectors.sphere.sphere_64QAM_1245 import Sphere64qam1245
-from python_code.detectors.sphere.cbsd import CBSD64qam
+from python_code.detectors.sphere.cbsd import CBSD64qam, SPHERE_FAST_RADIUS, SPHERE_FAST_KW
 from python_code.detectors.sphere.sphere_256qam_fourbits import Sphere256qamFourbits
-from python_code.utils.parallel import rows_pooled
 from python_code.detectors.lmmse.lmmse_equalizer import LmmseEqualize, LmmseDemod, ChannelEstimate, LMMSE_MAXLOG_LLR_SCALE
 
 from datetime import datetime
@@ -1408,16 +1407,16 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                     if (not(conf.increase_prime_modulation) or (conf.which_augment == 'AUGMENT_LMMSE') or (num_bits_pilot == 2)) and conf.make_64QAM_16QAM_percentage != 50 \
                             and not (num_bits_pilot == 6 and not getattr(conf, 'sphere_full_64qam', False)):
                         # Standard sphere decoder - all bits
-                        sphere_llr, detected_word_sphere_for_aug[pilot_first_half_bits:, :, re] = rows_pooled(
-                            SphereDecoder, H, sphere_rx, noise_var, conf.sphere_radius
+                        sphere_llr, detected_word_sphere_for_aug[pilot_first_half_bits:, :, re] = SphereDecoder(
+                            H, sphere_rx, noise_var, conf.sphere_radius
                         )
                         llr_out[pilot_first_half_bits:, :] = sphere_llr
                     elif num_bits_pilot == 4:
 
                         # QPSK→16QAM: 2 bits → 4 bits
                         detected_word_sphere_for_aug[pilot_first_half_bits+1::2, :, re] = 0.5
-                        llr_out_red, detected_word_sphere_for_aug[pilot_first_half_bits::2, :, re] = rows_pooled(
-                            Sphere16qamEvenbits, H,
+                        llr_out_red, detected_word_sphere_for_aug[pilot_first_half_bits::2, :, re] = Sphere16qamEvenbits(
+                            H,
                             sphere_rx,
                             noise_var=noise_var,
                             keep_bits=(0, 2),
@@ -1431,19 +1430,28 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                         # Sphere64qam* uses np.clip internally on values derived from
                         # noise_var, which fails if it's a CUDA tensor.
                         noise_var_f = float(noise_var)
+                        # CBSD path (completion below). sphere_fast applies only here: reduced RBSD
+                        # search (detectors/sphere/cbsd.py SPHERE_FAST_KW). The RBSD path
+                        # (increase_prime_modulation=1) keeps the full search.
+                        use_cbsd = (not(conf.increase_prime_modulation) or (conf.which_augment == 'AUGMENT_LMMSE')) \
+                            and conf.make_64QAM_16QAM_percentage != 50
+                        if use_cbsd and getattr(conf, 'sphere_fast', False):
+                            rbsd_radius, rbsd_kw = SPHERE_FAST_RADIUS, SPHERE_FAST_KW
+                        else:
+                            rbsd_radius, rbsd_kw = conf.sphere_radius, {}
                         if mode_64 == '0134':
-                            llr_out_4bits, hard_bits_4 = rows_pooled(
-                                Sphere64qam0134, H, sphere_rx, noise_var_f, conf.sphere_radius
+                            llr_out_4bits, hard_bits_4 = Sphere64qam0134(
+                                H, sphere_rx, noise_var_f, rbsd_radius, **rbsd_kw
                             )
                             keep_bits = [0, 1, 3, 4]
                         elif mode_64 == '1245':
-                            llr_out_4bits, hard_bits_4 = rows_pooled(
-                                Sphere64qam1245, H, sphere_rx, noise_var_f, conf.sphere_radius
+                            llr_out_4bits, hard_bits_4 = Sphere64qam1245(
+                                H, sphere_rx, noise_var_f, rbsd_radius, **rbsd_kw
                             )
                             keep_bits = [1, 2, 4, 5]
                         else:
-                            llr_out_4bits, hard_bits_4 = rows_pooled(
-                                Sphere64qam0235, H, sphere_rx, noise_var_f, conf.sphere_radius
+                            llr_out_4bits, hard_bits_4 = Sphere64qam0235(
+                                H, sphere_rx, noise_var_f, rbsd_radius, **rbsd_kw
                             )
                             keep_bits = [0, 2, 3, 5]
 
@@ -1464,7 +1472,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                                 llr_out_sub[i6_base + bit_idx, :] = llr_out_4bits[i4_base + j, :]
                                 hard_out_sub[i6_base + bit_idx, :] = hard_bits_4[i4_base + j, :]
 
-                        if (not(conf.increase_prime_modulation) or (conf.which_augment == 'AUGMENT_LMMSE')) and conf.make_64QAM_16QAM_percentage != 50:
+                        if use_cbsd:
                             # 64QAM cases that used the full sphere before sphere_full_64qam (which is False here):
                             # CBSD = RBSD's 4 LLRs above, unchanged, plus classical max-log completion
                             # of the 2 dropped bits (detectors/sphere/cbsd.py)
@@ -1477,8 +1485,8 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                     elif num_bits_pilot == 8:
                         # 16QAM→256QAM: 4 bits → 8 bits
                         # Use Sphere256qamFourbits to calculate bits 0, 3, 4, 7
-                        llr_out_4bits, hard_bits_4 = rows_pooled(
-                            Sphere256qamFourbits, H, sphere_rx, noise_var, conf.sphere_radius
+                        llr_out_4bits, hard_bits_4 = Sphere256qamFourbits(
+                            H, sphere_rx, noise_var, conf.sphere_radius
                         )
 
                         # Expand from 4 bits to 8 bits per symbol (only over the sphere_rx symbols)
@@ -1529,8 +1537,8 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
 
                     else:
                         # Fallback for other bit configurations
-                        sphere_llr, detected_word_sphere_for_aug[pilot_first_half_bits:, :, re] = rows_pooled(
-                            SphereDecoder, H, sphere_rx, noise_var, conf.sphere_radius
+                        sphere_llr, detected_word_sphere_for_aug[pilot_first_half_bits:, :, re] = SphereDecoder(
+                            H, sphere_rx, noise_var, conf.sphere_radius
                         )
                         llr_out[pilot_first_half_bits:, :] = sphere_llr
 

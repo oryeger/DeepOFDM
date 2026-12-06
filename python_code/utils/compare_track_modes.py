@@ -49,8 +49,11 @@ LONG = lambda p: ("\\\\?\\" + os.path.abspath(p)) if os.name == "nt" else p   # 
 # Fixed categorical order (blue, orange, aqua, yellow, magenta, green, violet, near-black);
 # markers are a second, non-color identity channel. Slot 7 was red (#e34948) - too close to the
 # orange of slot 1 - so it is near-black now (still distinct from the dashed gray LMMSE reference).
-COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#2b2b2b"]
-MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
+# Slots 8-11 (brown, cyan, crimson, lavender) added so up to 12 modes fit one figure (build_analysis.py
+# splits figures every len(COLORS) modes); their markers differ from slots 0-7 as well.
+COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#2b2b2b",
+          "#8c564b", "#17becf", "#a5162b", "#b07cd6"]
+MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*", "h", "<", ">", "p"]
 LMMSE_COLOR = "#8a8a85"
 # aug=<token> -> (CSV column suffix, legend name) of the primary receiver used as the dashed reference
 AUG_REF = {"aDEEPSIC": ("deepsic", "DeepSIC"), "aDEEPRX": ("deeprx", "DeepRx"), "aSPHERE": ("sphere", "Sphere")}

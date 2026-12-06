@@ -13,8 +13,6 @@ from python_code.utils.constants import HALF, TRAIN_PERCENTAGE
 from python_code.utils.probs_utils import prob_to_BPSK_symbol
 from python_code.utils.constants import SHOW_ALL_ITERATIONS
 from python_code.utils.probs_utils import ensure_tensor_iterable
-from python_code.utils.parallel import (num_workers, run_tasks, task_seed_base, seeded,
-                                        state_to_numpy, load_numpy_state)
 import numpy as np
 
 Softmax = torch.nn.Softmax(dim=1)
@@ -150,27 +148,6 @@ class DeepSICTrainer(Trainer):
         the previous code used, just kept for every UE instead of only UE 0)."""
         train_loss_vect_users = [None] * n_users
         val_loss_vect_users = [None] * n_users
-        # Pooled path (utils/parallel.py): every (RE, UE) network is independent within
-        # iteration i, so with >=2 workers they train in parallel. Loss curves kept per UE from
-        # the last RE, as in the serial loop below.
-        n_workers = num_workers()
-        if n_workers >= 2:
-            units = [(re, user) for re in range(conf.num_res) for user in range(n_users)]
-            seed_base = task_seed_base()
-
-            def _make_task(re, user):
-                def _task():
-                    tl, vl = self._train_model(model[re][user][i], tx_all[user][:, re], rx_all[user][:, :, re].to(DEVICE), num_bits, epochs,
-                                               network_id=f"u={user} re={re} it={i}")
-                    return state_to_numpy(model[re][user][i]), tl, vl
-                return seeded(_task, seed_base + re * n_users + user)
-
-            results = run_tasks([_make_task(re, user) for re, user in units], n_workers)
-            for (re, user), (state, tl, vl) in zip(units, results):
-                load_numpy_state(model[re][user][i], state)
-                train_loss_vect_users[user] = tl
-                val_loss_vect_users[user] = vl
-            return train_loss_vect_users, val_loss_vect_users
         for re in range(conf.num_res):
             for user in range(n_users):
                 net_id = f"u={user} re={re} it={i}"

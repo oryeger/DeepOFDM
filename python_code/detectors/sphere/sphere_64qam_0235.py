@@ -40,6 +40,7 @@ def Sphere64qam0235(
     bruteforce_max_users=4,
     forced_radius_expand=10.0,
     max_nodes_forced=50000,
+    clip_llr_missing=8.0,      # guarantee_mode="clip": |LLR| given to a bit whose counter-hypothesis was not found
 
     debug=False,
 ):
@@ -468,6 +469,17 @@ def Sphere64qam0235(
                             if not np.isfinite(dmin[u, j, b]):
                                 d_forced = forced_bit_min(y_tilde, forced_radius_sq, u, j, b)
                                 dmin[u, j, b] = d_forced if np.isfinite(d_forced) else forced_radius_sq
+            elif mode == "clip":
+                # List-sphere LLR clipping: no extra search. The best point's own bit gets
+                # best_dist, and a missing counter-hypothesis gets best_dist + clip_llr_missing *
+                # noise_var, so its LLR is +-clip_llr_missing.
+                bb_clip = bits_table_4[best_idx]
+                for u in range(n_users):
+                    for j in range(kout):
+                        b_best = int(bb_clip[u, j])
+                        dmin[u, j, b_best] = min(dmin[u, j, b_best], best_dist)
+                        if not np.isfinite(dmin[u, j, 1 - b_best]):
+                            dmin[u, j, 1 - b_best] = best_dist + clip_llr_missing * noise_var
 
         # Hard bits from best super-symbol
         bb_best = bits_table_4[best_idx]

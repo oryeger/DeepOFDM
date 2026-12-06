@@ -25,6 +25,22 @@ from python_code.detectors.sphere.sphere_64qam_0235 import Sphere64qam0235
 from python_code.detectors.sphere.sphere_64QAM_0134 import Sphere64qam0134
 from python_code.detectors.sphere.sphere_64QAM_1245 import Sphere64qam1245
 
+# sphere_fast=True (CBSD only): reduced RBSD search, traded for worse performance.
+# Babai-seeded radius (radius=inf path, radius_sq = 1.5 x Babai distance, so it follows the noise
+# level per symbol), one attempt, small candidate list and leaf cap, and no brute-force /
+# forced-bit fallback: a missing counter-hypothesis gives LLR = +-clip_llr_missing (list-sphere
+# LLR clipping). Pass as radius=SPHERE_FAST_RADIUS, **SPHERE_FAST_KW.
+SPHERE_FAST_RADIUS = np.inf
+SPHERE_FAST_KW = dict(
+    use_babai_init=True,
+    init_expand=1.5,
+    max_attempts=1,
+    max_leaves=256,
+    max_cands_per_level=4,
+    guarantee_mode="clip",
+    clip_llr_missing=8.0,
+)
+
 _RBSD = {
     '0134': (Sphere64qam0134, [0, 1, 3, 4]),
     '1245': (Sphere64qam1245, [1, 2, 4, 5]),
@@ -48,7 +64,8 @@ def _set_tables(keep_bits):
     return {k: np.array(v, dtype=np.int32) for k, v in sets.items()}
 
 
-def CBSD64qam(H, y, noise_var=1.0, radius=np.inf, mode='1245', llr_clip=10000.0, rbsd_out=None):
+def CBSD64qam(H, y, noise_var=1.0, radius=np.inf, mode='1245', llr_clip=10000.0, rbsd_out=None,
+              fast=False):
     """Run RBSD (mode '0134' / '1245' / '0235') and complete its two dropped bits.
 
     Args:
@@ -60,6 +77,7 @@ def CBSD64qam(H, y, noise_var=1.0, radius=np.inf, mode='1245', llr_clip=10000.0,
         llr_clip: LLR clipping, same default as RBSD.
         rbsd_out: optional (llr_4, hard_4) already returned by the same RBSD call on (H, y),
                   to avoid running RBSD twice. If None, RBSD is run here.
+        fast: when RBSD is run here, use the reduced search (SPHERE_FAST_KW, radius ignored).
 
     Returns:
         llr_6: (n_symbols * 6, n_users) LLRs for all 6 bits, log(P0/P1), symbol-major
@@ -69,7 +87,12 @@ def CBSD64qam(H, y, noise_var=1.0, radius=np.inf, mode='1245', llr_clip=10000.0,
     """
     rbsd, keep_bits = _RBSD[mode]
     drop_bits = [b for b in range(6) if b not in keep_bits]
-    llr_4, hard_4 = rbsd_out if rbsd_out is not None else rbsd(H, y, noise_var, radius)
+    if rbsd_out is not None:
+        llr_4, hard_4 = rbsd_out
+    elif fast:
+        llr_4, hard_4 = rbsd(H, y, noise_var, SPHERE_FAST_RADIUS, **SPHERE_FAST_KW)
+    else:
+        llr_4, hard_4 = rbsd(H, y, noise_var, radius)
 
     H = np.asarray(H)
     y = np.asarray(y)

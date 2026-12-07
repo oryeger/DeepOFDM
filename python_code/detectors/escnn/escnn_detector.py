@@ -33,16 +33,38 @@ class FiLMLayer(nn.Module):
         return gamma * x + beta
 
 
+_PROB_EPS = 1e-7  # logit() clamp for the LLR-domain baselines: |LLR| <= ~16.1
+
+
 class ESCNNDetector(nn.Module):
-    def __init__(self, num_bits, n_users):
+    def __init__(self, num_bits, n_users, user: int = 0):
         """
         cond_dim:
             Dimension of conditioning vector for FiLM (e.g. SNR features).
             If None, FiLM is disabled and the model behaves exactly like
             the original ESCNNDetector.
+
+        user: index of the user this module refines (only used by the esllrsy/esllrs baselines,
+            which need to locate that user's own primary-LLR channels in the input).
+
+        Reviewer-ablation baselines (#11/#23), both flags False = unchanged ESCNN ('conv'):
+          conf.esllrsy - element-wise scale over all inputs (rx samples and/or primary
+                        LLRs, per no_probs/no_samples), then ONE 1x1 linear layer (per RE, no
+                        neighbouring subcarriers, no nonlinearity) to this user's num_bits LLRs.
+          conf.esllrs - element-wise scale over this user's own primary LLRs only:
+                        L'[n, b] = w[n, b] * L[n, b]. No rx samples, no other users, no convs.
+          Both baselines work in the LLR domain (primary probabilities -> logit) and are
+          initialized to the identity, i.e. they start as the unaugmented primary.
         """
         super(ESCNNDetector, self).__init__()
         torch.manual_seed(42)
+        esllrsy = bool(getattr(conf, 'esllrsy', False))
+        esllrs = bool(getattr(conf, 'esllrs', False))
+        if esllrsy and esllrs:
+            raise ValueError("ESCNNDetector: esllrsy and esllrs are mutually exclusive")
+        self.arch = 'esllrsy' if esllrsy else ('esllrs' if esllrs else 'conv')
+        self.user = user
+        self.num_bits = num_bits
 
         # --------- original channel computation ----------
         no_samples = getattr(conf, 'no_samples', False)
@@ -115,6 +137,53 @@ class ESCNNDetector(nn.Module):
         self._bypass_fc2 = (not loading_weights) and freeze_mode in (
             "second_conv", "scale_only", "last_conv_only", "first_conv_only", "first_conv_and_scale_only", "all")
         self.set_load_freeze(freeze_mode)
+
+        # --------- reviewer-ablation baselines (esllrsy / esllrs) ---------
+        # fc1/fc2/fc3/scale above stay constructed (unused) so set_stage/set_load_freeze and
+        # save/load keep working unchanged.
+        self.n_rx_ch = 0 if conf.no_probs or no_samples else int(conf.n_ants * 2)
+        self.base_scale = None
+        self.head_1x1 = None
+        if self.arch != 'conv':
+            if freeze_mode != 'none' or loading_weights or conf.use_film:
+                raise ValueError(f"ESCNNDetector: {self.arch}=True supports only escnn_load_freeze='none', "
+                                 f"no loaded weights and no FiLM")
+            if self.arch == 'esllrs' and conf.no_probs:
+                raise ValueError("ESCNNDetector: esllrs needs the primary LLRs (no_probs must be False)")
+            own_start = (0 if conf.no_probs else self.n_rx_ch + user * num_bits)
+            self.own_slice = slice(own_start, own_start + num_bits)
+            if self.arch == 'esllrs':
+                self.base_scale = nn.Parameter(torch.ones(num_bits * conf.num_res))
+            else:  # esllrsy
+                self.base_scale = nn.Parameter(torch.ones(conv_num_channels * conf.num_res))
+                self.head_1x1 = nn.Conv2d(conv_num_channels, num_bits, kernel_size=(1, 1))
+                with torch.no_grad():
+                    self.head_1x1.weight.zero_()
+                    self.head_1x1.bias.zero_()
+                    if not conf.no_probs:  # identity on this user's own LLRs
+                        for n in range(num_bits):
+                            self.head_1x1.weight[n, own_start + n, 0, 0] = 1.0
+
+    def _forward_baseline(self, rx_prob):
+        """esllrsy / esllrs. rx_prob: (B, C_in, num_res, 1), with the primary
+        probabilities in the channels after the 2*n_ants rx-sample channels (or alone when
+        no_samples). Returns (sigmoid(llrs), llrs) like forward()."""
+        def to_llr(p):
+            p = p.clamp(_PROB_EPS, 1.0 - _PROB_EPS)
+            return torch.log(p) - torch.log1p(-p)
+
+        if self.arch == 'esllrs':
+            llr_own = to_llr(rx_prob[:, self.own_slice, :, :])                     # (B, N, R, 1)
+            w = self.base_scale.view(1, self.num_bits, -1, 1)
+            llrs = w * llr_own
+        else:  # esllrsy
+            if conf.no_probs:
+                x = rx_prob
+            else:
+                x = torch.cat((rx_prob[:, :self.n_rx_ch, :, :], to_llr(rx_prob[:, self.n_rx_ch:, :, :])), dim=1)
+            x = x * self.base_scale.view(1, x.shape[1], -1, 1)
+            llrs = self.head_1x1(x)
+        return torch.sigmoid(llrs), llrs
 
     def set_stage(self, stage: str):
         assert stage in ["base", "film", "scale_only"]
@@ -244,6 +313,8 @@ class ESCNNDetector(nn.Module):
         Returns:
             soft_estimation, llrs   (same as original code)
         """
+        if self.arch != 'conv':
+            return self._forward_baseline(rx_prob)
         if conf.use_film:
             # FiLM conditioning expects the first 2*n_ants channels to be samples
             # (rx). In no_samples mode the input has no samples, so FiLM is not

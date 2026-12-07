@@ -552,13 +552,19 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
     show_sphere = "SPHERE" in pat_upper and "PRIME_1" not in pat_upper
 
     mi_files_exist = any(f.endswith("_mi.csv") for f in all_files)
+    # _ece.csv companions (same column layout as _mi.csv, total_ber_* columns hold the ECE):
+    # when present, ECE gets a 4th panel on the main figure (the per-UE figures keep their layout).
+    ece_files_exist = any(f.endswith("_ece.csv") for f in all_files)
 
     if mi_files_exist:
-        fig, axes = plt.subplots(1, 3, figsize=(21, 6.5))
-        subplot_index = {"BER": 2, "BLER": 0, "MI": 1}
+        ue_subplot_index = {"BER": 2, "BLER": 0, "MI": 1}
     else:
-        fig, axes = plt.subplots(1, 2, figsize=(15.6, 6.5))
-        subplot_index = {"BER": 1, "BLER": 0}
+        ue_subplot_index = {"BER": 1, "BLER": 0}
+    subplot_index = dict(ue_subplot_index)
+    if ece_files_exist:
+        subplot_index["ECE"] = len(subplot_index)
+    n_panels = len(subplot_index)
+    fig, axes = plt.subplots(1, n_panels, figsize=({2: 15.6, 3: 21, 4: 28}[n_panels], 6.5))
 
     # Second figure, same layout, dedicated to per-user (UE) lines only -- kept
     # separate from the pooled/overall figure above so neither gets cluttered.
@@ -587,6 +593,8 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
     plot_types = ["BLER", "BER"]
     if mi_files_exist:
         plot_types = ["BLER", "MI", "BER"]
+    if ece_files_exist:
+        plot_types.append("ECE")
 
     bler_snrs = None
     bler_avg_curves = None
@@ -594,11 +602,15 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
     ber_avg_curves = None
     mi_snrs = None
     mi_avg_curves = None
+    ece_snrs = None
+    ece_avg_curves = None
 
     for plot_type in plot_types:
         ax = axes[subplot_index[plot_type]]
-        ax_ue = axes_ue[subplot_index[plot_type]] if axes_ue is not None else None
-        ax_ue_by_user = [a_u[subplot_index[plot_type]] for a_u in axes_ue_by_user]
+        # per-UE figures have no ECE panel
+        on_ue = plot_type in ue_subplot_index
+        ax_ue = axes_ue[ue_subplot_index[plot_type]] if (axes_ue is not None and on_ue) else None
+        ax_ue_by_user = [a_u[ue_subplot_index[plot_type]] for a_u in axes_ue_by_user] if on_ue else []
 
         if plot_type == "BER":
             search_pattern = r"SNR=(-?\d+)"
@@ -610,6 +622,13 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
             target_y = 0.1
             ylabel_cur = "BLER"
             use_log_interp_for_missing = True
+        elif plot_type == "ECE":
+            search_pattern = r"_SNR=(-?\d+)_ece\.csv$"
+            target_y = None
+            ylabel_cur = "ECE"
+            # linear: ECE is not monotone in SNR, so the log path's non-monotonic-point removal
+            # (meant for BLER/BER waterfalls) must not touch it
+            use_log_interp_for_missing = False
         else:  # MI
             search_pattern = r"_SNR=(-?\d+)_mi\.csv$"
             target_y = None
@@ -635,7 +654,8 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
             for file in seed_files:
                 # BER pattern also matches the _bler/_mi companions (same total_ber_* columns), so
                 # without a BER csv the BLER file would be read as BER - never use them for BER.
-                if plot_type == "BER" and (file.endswith("_bler.csv") or file.endswith("_mi.csv")):
+                if plot_type == "BER" and (file.endswith("_bler.csv") or file.endswith("_mi.csv")
+                                           or file.endswith("_ece.csv")):
                     continue
                 match = re.search(search_pattern, file)
                 if match:
@@ -867,6 +887,8 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
             bler_snrs = snrs
         elif plot_type == "BER":
             ber_snrs = snrs
+        elif plot_type == "ECE":
+            ece_snrs = snrs
         else:  # MI
             mi_snrs = snrs
 
@@ -956,7 +978,59 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
         markers = ["o", "*", "x", "D", "+", "s"]
         dashes = [":", "-.", "--", "-", "-"]
 
-        if plot_type == "MI":
+        if plot_type == "ECE":
+            # The generic column parser above already put the _ece.csv's total_ber_* columns into the
+            # ber_* keys (in this panel they hold ECE values) - read them from there. Pooled lines
+            # only (no per-UE ECE figures). Same detectors/colors/markers as the MI panel.
+            ece_1 = avg("ber_1", use_log_interp=False)
+            ece_2 = avg("ber_2", use_log_interp=False)
+            ece_3 = avg("ber_3", use_log_interp=False)
+            ece_jointllr_1 = avg("ber_jointllr_1", use_log_interp=False)
+            ece_lmmse = avg("ber_lmmse", use_log_interp=False)
+            ece_sphere = avg("ber_sphere", use_log_interp=False)
+            ece_deeprx = avg("ber_deeprx", use_log_interp=False)
+            ece_deepsic_1 = avg("ber_deepsic_1", use_log_interp=False)
+
+            ece_avg_curves = {
+                "ece_1":          ece_1,
+                "ece_2":          ece_2,
+                "ece_3":          ece_3,
+                "ece_lmmse":      ece_lmmse,
+                "ece_sphere":     ece_sphere,
+                "ece_deeprx":     ece_deeprx,
+                "ece_deepsic_1":  ece_deepsic_1,
+                "ece_jointllr_1": ece_jointllr_1,
+            }
+
+            def _has(y):
+                a = np.asarray(y, dtype=float)
+                return np.isfinite(a).any() and not np.all(a[np.isfinite(a)] == 0)
+
+            ax.semilogy(snrs, ece_1, linestyle=dashes[0] if plot_all_escnn else USER_LINESTYLES[0],
+                        marker=markers[0], color="g", label="ESCNN1" if plot_all_escnn else "ESCNN")
+            if plot_all_escnn:
+                ax.semilogy(snrs, ece_2, linestyle=dashes[1], marker=markers[1], color="g", label="ESCNN2")
+                ax.semilogy(snrs, ece_3, linestyle=dashes[2], marker=markers[2], color="g", label="ESCNN3")
+            if _has(ece_jointllr_1):
+                ax.semilogy(snrs, ece_jointllr_1, linestyle="-", marker=markers[5], color="b", label="JointLLR1")
+            if _has(ece_lmmse):
+                ax.semilogy(snrs, ece_lmmse, linestyle=USER_LINESTYLES[0], marker=markers[0], color="r", label="LMMSE")
+            if show_sphere and _has(ece_sphere):
+                ax.semilogy(snrs, ece_sphere, linestyle=dashes[4], marker=markers[4], color="brown", label="Sphere")
+            if _has(ece_deepsic_1):
+                ax.semilogy(snrs, ece_deepsic_1, linestyle=dashes[0], marker=markers[0], color="purple", label="DeepSIC1")
+            if _has(ece_deeprx):
+                ax.semilogy(snrs, ece_deeprx, linestyle=dashes[3], marker=markers[3], color="cyan", label="DeepRx")
+
+            ax.set_xlabel("SNR (dB)")
+            ax.set_ylabel(ylabel_cur)
+            ax.grid(True, which="both")
+            # ECE usually spans < 2 decades - label the minor ticks so values can be read off
+            from matplotlib.ticker import LogFormatterSciNotation
+            ax.yaxis.set_minor_formatter(LogFormatterSciNotation(labelOnlyBase=False, minor_thresholds=(2, 0.5)))
+            _grouped_legend(ax)
+
+        elif plot_type == "MI":
             # MI is bounded at 1 bit/symbol; values above are numerical artifacts.
             def _clip_mi(v):
                 arr = np.asarray(v, dtype=float)
@@ -1365,7 +1439,23 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
         mi_deepsic_arr   = _a_mi("mi_deepsic_1")
         mi_jointllr_arr  = _a_mi("mi_jointllr_1")
 
+        # ECE arrays (pulled from ECE iteration; all-NaN when the run wrote no _ece.csv)
+        def _a_ece(key):
+            if ece_avg_curves is None:
+                return np.full(len(bler_snrs), np.nan)
+            return np.asarray(ece_avg_curves.get(key, [np.nan] * len(ece_snrs)), dtype=float)
+
+        ece_escnn_arr    = _a_ece("ece_1")
+        ece_escnn_2_arr  = _a_ece("ece_2")
+        ece_escnn_3_arr  = _a_ece("ece_3")
+        ece_lmmse_arr    = _a_ece("ece_lmmse")
+        ece_sphere_arr   = _a_ece("ece_sphere")
+        ece_deeprx_arr   = _a_ece("ece_deeprx")
+        ece_deepsic_arr  = _a_ece("ece_deepsic_1")
+        ece_jointllr_arr = _a_ece("ece_jointllr_1")
+
         snrs_arr = np.array(bler_snrs)
+        ece_snrs_arr = np.array(ece_snrs) if ece_snrs is not None else snrs_arr
         ber_snrs_arr = np.array(ber_snrs) if ber_snrs is not None else snrs_arr
         mi_snrs_arr  = np.array(mi_snrs)  if mi_snrs  is not None else snrs_arr
         bler_target_mat = 0.1
@@ -1399,6 +1489,13 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
                 f"supported: {sorted(mi_no_aug_map)}. Refusing to silently fall back."
             )
         mi_no_aug_arr = mi_no_aug_map[aug_type]
+
+        ece_no_aug_arr = {
+            "LMMSE":   ece_lmmse_arr,
+            "SPHERE":  ece_sphere_arr,
+            "DEEPRX":  ece_deeprx_arr,
+            "DEEPSIC": ece_deepsic_arr,
+        }[aug_type]   # aug_type already validated by the BLER/MI maps above
 
         def _snr_target(arr):
             return _safe_interp_x_to_y(arr.tolist(), snrs_arr.tolist(), bler_target_mat)
@@ -1449,6 +1546,19 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
             "mi_aug_2":          mi_escnn_2_arr,
             "mi_aug_3":          mi_escnn_3_arr,
             "mi_no_aug":         mi_no_aug_arr,
+
+            # ECE curves (on ece_snrs; all-NaN when no _ece.csv)
+            "ece_snrs":          ece_snrs_arr,
+            "ece_escnn":         ece_escnn_arr,
+            "ece_escnn_2":       ece_escnn_2_arr,
+            "ece_escnn_3":       ece_escnn_3_arr,
+            "ece_lmmse":         ece_lmmse_arr,
+            "ece_sphere":        ece_sphere_arr,
+            "ece_deeprx":        ece_deeprx_arr,
+            "ece_deepsic":       ece_deepsic_arr,
+            "ece_jointllr":      ece_jointllr_arr,
+            "ece_aug":           ece_escnn_arr,
+            "ece_no_aug":        ece_no_aug_arr,
 
             # SNR targets (BLER @ 10%)
             "snr_target_aug":    _snr_target(bler_escnn_arr),

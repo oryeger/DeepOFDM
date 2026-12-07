@@ -198,6 +198,39 @@ def calc_mi_from_ldpc(tx_aligned: np.ndarray, llr_aligned: np.ndarray, user_idx:
     return _mi_from_flat(llr_flat, tx_flat)
 
 
+ECE_NUM_BINS = 15
+
+
+def calc_ece_from_ldpc(tx_aligned: np.ndarray, llr_aligned: np.ndarray, user_idx: int = None) -> float:
+    """Expected calibration error (ECE) of LDPC-decoder-input LLRs, same inputs as calc_mi_from_ldpc.
+
+    Guo et al. (ICML 2017) / Naeini et al. (AAAI 2015), applied per bit. Project LLR convention
+    L = log(p(b=1)/p(b=0)), L>0 => bit=1. With p = sigmoid(L), the confidence of the hard
+    decision is c = max(p, 1-p) = sigmoid(|L|), in [0.5, 1]. c is split into ECE_NUM_BINS
+    equal-width bins on [0.5, 1] and
+        ECE = sum_m (|B_m|/N) * |acc(B_m) - conf(B_m)| = sum_m |sum_acc_m - sum_conf_m| / N.
+    Returned as a fraction (not %).
+
+    Unlike calc_mi_from_ldpc there is no 50000-bit subsample: ECE is driven by the rare
+    low-confidence bins, which a subsample would thin out further, and it is O(N) anyway.
+
+    user_idx, when given, restricts the estimate to that single user (axis 0).
+    """
+    if user_idx is not None:
+        tx_aligned = tx_aligned[user_idx:user_idx + 1]
+        llr_aligned = llr_aligned[user_idx:user_idx + 1]
+    l = np.asarray(llr_aligned, dtype=np.float64).flatten()
+    b = np.asarray(tx_aligned).flatten()
+    finite = np.isfinite(l)
+    l = np.where(finite, l, np.sign(np.nan_to_num(l)) * 1e30)  # +-inf -> huge finite, nan -> 0
+    c = 1.0 / (1.0 + np.exp(-np.abs(l)))  # exp(-|L|) <= 1, no overflow
+    correct = ((l > 0) == (b == 1)).astype(np.float64)
+    bin_idx = np.minimum(((c - 0.5) * 2.0 * ECE_NUM_BINS).astype(np.int64), ECE_NUM_BINS - 1)
+    sum_conf = np.bincount(bin_idx, weights=c, minlength=ECE_NUM_BINS)
+    sum_acc = np.bincount(bin_idx, weights=correct, minlength=ECE_NUM_BINS)
+    return float(np.sum(np.abs(sum_acc - sum_conf)) / max(l.size, 1))
+
+
 def calc_gfmi(llrs_mat) -> float:
     """Blind (genie-free) per-bit MI estimator from LLRs alone.
 
@@ -441,6 +474,16 @@ def _build_escnn_filename_suffix(chan_text, mod_text, train_samples, n_users, ep
     title_string = title_string + '_wd=' + str(getattr(conf, 'escnn_weight_decay', 0.0))
     title_string = title_string + '_iqg=' + str(getattr(conf, 'iqmm_gain', 0))
     title_string = title_string + '_iqp=' + str(getattr(conf, 'iqmm_phase', 0))
+    # Input/architecture ablation (reviewers #11/#23): tagged only when not the default, so
+    # existing weight/CSV names and hashes are unchanged.
+    if getattr(conf, 'esllrsy', False):
+        title_string = title_string + '_esllrsy'
+    elif getattr(conf, 'esllrs', False):
+        title_string = title_string + '_esllrs'
+    if conf.no_probs:
+        title_string = title_string + '_in=y'
+    elif getattr(conf, 'no_samples', False):
+        title_string = title_string + '_in=llr'
     return title_string
 
 
@@ -450,7 +493,7 @@ def _escnn_weights_tag(suffix: str) -> str:
 
 
 # Suffixes run_evaluate appends to the results title; the longest one bounds the filename length.
-_OUTPUT_SUFFIXES = (".csv", "_bler.csv", "_mi.csv")
+_OUTPUT_SUFFIXES = (".csv", "_bler.csv", "_mi.csv", "_ece.csv")
 _MAX_FILENAME_BYTES = 255   # Linux NAME_MAX (ext4 etc.) - a longer name fails to open for writing
 
 
@@ -925,6 +968,17 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
     total_mi_lmmse_user = [[] for _ in range(n_users)]
     total_mi_deeprx_user = [[] for _ in range(n_users)]
     total_mi_sphere_user = [[] for _ in range(n_users)]
+    # ECE (mcs > -1 only, same LLRs as the LDPC decoder / MI), mirrors the MI lists above
+    total_ece_list = [[] for _ in range(iterations)]
+    total_ece_deeprx = []
+    total_ece_lmmse = []
+    total_ece_sphere = []
+    total_ece_deepsic_list = [[] for _ in range(iterations)]
+    total_ece_user_lists = [[[] for _ in range(iterations)] for _ in range(n_users)]
+    total_ece_deepsic_user_lists = [[[] for _ in range(iterations)] for _ in range(n_users)]
+    total_ece_lmmse_user = [[] for _ in range(n_users)]
+    total_ece_deeprx_user = [[] for _ in range(n_users)]
+    total_ece_sphere_user = [[] for _ in range(n_users)]
     Final_SNR = conf.snr + conf.num_snrs - 1
 
     if mod_data == 2:
@@ -2325,6 +2379,42 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                                 for u in range(n_users):
                                     total_mi_deeprx_user[u].append(0)
 
+                    # ECE from the same LLRs that go to the LDPC decoder (mirrors the MI block above).
+                    if getattr(conf, 'calc_ece', False):
+                        if iteration == 0:
+                            tx_aligned = tx_data.cpu().numpy().transpose(1, 0, 2).reshape(n_users, -1)
+                            tx_aligned_for_ber = tx_data_for_ber.cpu().numpy().transpose(1, 0, 2).reshape(n_users, -1)
+
+                        total_ece_list[iteration].append(calc_ece_from_ldpc(tx_aligned_for_ber, llr_all_res))
+                        for u in range(n_users):
+                            total_ece_user_lists[u][iteration].append(calc_ece_from_ldpc(tx_aligned_for_ber, llr_all_res, user_idx=u))
+
+                        if run_deepsic:
+                            total_ece_deepsic_list[iteration].append(calc_ece_from_ldpc(tx_aligned, llr_all_res_deepsic))
+                            for u in range(n_users):
+                                total_ece_deepsic_user_lists[u][iteration].append(calc_ece_from_ldpc(tx_aligned, llr_all_res_deepsic, user_idx=u))
+
+                        if iteration == 0:
+                            total_ece_lmmse.append(calc_ece_from_ldpc(tx_aligned, llr_all_res_lmmse))
+                            for u in range(n_users):
+                                total_ece_lmmse_user[u].append(calc_ece_from_ldpc(tx_aligned, llr_all_res_lmmse, user_idx=u))
+                            if run_sphere:
+                                total_ece_sphere.append(calc_ece_from_ldpc(tx_aligned, llr_all_res_sphere))
+                                for u in range(n_users):
+                                    total_ece_sphere_user[u].append(calc_ece_from_ldpc(tx_aligned, llr_all_res_sphere, user_idx=u))
+                            else:
+                                total_ece_sphere.append(0)
+                                for u in range(n_users):
+                                    total_ece_sphere_user[u].append(0)
+                            if run_deeprx:
+                                total_ece_deeprx.append(calc_ece_from_ldpc(tx_aligned, llr_all_res_deeprx))
+                                for u in range(n_users):
+                                    total_ece_deeprx_user[u].append(calc_ece_from_ldpc(tx_aligned, llr_all_res_deeprx, user_idx=u))
+                            else:
+                                total_ece_deeprx.append(0)
+                                for u in range(n_users):
+                                    total_ece_deeprx_user[u].append(0)
+
 
             else:
                 for iteration in range(iterations):
@@ -2819,6 +2909,40 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
             file_path_mi = os.path.abspath(os.path.join(output_dir, title_string) + "_mi.csv")
             df_mi.to_csv(_long_path(file_path_mi), index=False)
             print(f"[CSV] wrote {file_path_mi}", flush=True)
+
+        if getattr(conf, 'calc_ece', False) and conf.mcs > -1:
+            # Same column naming as the _mi.csv (total_ber_* keys), values are ECE fractions.
+            data_ece = {
+                "SNR_range": SNR_range[:len(total_ece_lmmse)],
+                "total_ber_lmmse": total_ece_lmmse,
+            }
+            if run_sphere:
+                data_ece["total_ber_sphere"] = total_ece_sphere
+            if run_deeprx:
+                data_ece["total_ber_deeprx"] = total_ece_deeprx
+            if run_deepsic:
+                for i in range(conf.iterations):
+                    data_ece[f"total_ber_deepsic_{i + 1}"] = total_ece_deepsic_list[i]
+            for i in range(conf.iterations):
+                data_ece[f"total_ber_{i + 1}"] = total_ece_list[i]
+            for u in range(n_users):
+                data_ece[f"total_ber_lmmse_user{u}"] = total_ece_lmmse_user[u]
+                if run_sphere:
+                    data_ece[f"total_ber_sphere_user{u}"] = total_ece_sphere_user[u]
+                if run_deeprx:
+                    data_ece[f"total_ber_deeprx_user{u}"] = total_ece_deeprx_user[u]
+            for i in range(conf.iterations):
+                for u in range(n_users):
+                    data_ece[f"total_ber_user{u}_{i + 1}"] = total_ece_user_lists[u][i]
+            if run_deepsic:
+                for i in range(conf.iterations):
+                    for u in range(n_users):
+                        data_ece[f"total_ber_deepsic_user{u}_{i + 1}"] = total_ece_deepsic_user_lists[u][i]
+
+            df_ece = pd.DataFrame(data_ece)
+            file_path_ece = os.path.abspath(os.path.join(output_dir, title_string) + "_ece.csv")
+            df_ece.to_csv(_long_path(file_path_ece), index=False)
+            print(f"[CSV] wrote {file_path_ece}", flush=True)
 
         if snr_cur in conf.save_loss_plot_snr:
             print(f'[JPG] saving plots for SNR={snr_cur} to {output_dir}', flush=True)

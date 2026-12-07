@@ -80,7 +80,10 @@ run_e2e: False
 iters_e2e: 1
 no_probs: False
 no_samples: False  # ESCNN-only: feed only LLRs (no rx samples). Mutually exclusive with no_probs.
+esllrsy: False  # reviewer ablation #11: element-wise scale + one 1x1 linear layer instead of the ESCNN network
+esllrs: False  # reviewer ablation #11: element-wise scale over the user's own primary LLRs only. Mutually exclusive with esllrsy
 calc_mi: True
+calc_ece: False  # mcs>-1 only: ECE (15 equal-width bins, Guo 2017) of the LDPC-input LLRs, written to *_ece.csv
 mi_estimator: 'histogram' # gmi, histogram
 llr_nll_mode: 'none'  # 'none' (show BER on plot), 'consistent' (NLL with σ²=2μ), 'fitted' (NLL with free σ²), 'both'
 pretrain_loss: 'bce'  # 'bce' (BCEWithLogitsLoss) | 'gfmi' (blind EXIT-MI loss, no transmitted bits used)

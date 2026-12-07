@@ -98,8 +98,8 @@ class ESCNNTrainer(Trainer):
 
     def _initialize_detector(self, num_bits, n_users, n_ants):
 
-        self.detector = [[ESCNNDetector(num_bits, n_users).to(DEVICE) for _ in range(ESCNN_ITERATIONS)] for _ in
-                         range(n_users)]  # 2D list for Storing the ESCNN Networks
+        self.detector = [[ESCNNDetector(num_bits, n_users, user=user).to(DEVICE) for _ in range(ESCNN_ITERATIONS)]
+                         for user in range(n_users)]  # 2D list for Storing the ESCNN Networks
 
     def _train_model(self, single_model: nn.Module, tx: torch.Tensor, rx_prob: torch.Tensor, num_bits:int, epochs: int, first_half_flag: bool, stage: str, network_id: str = "",
                       payload_symbols_per_slot: int = NUM_SYMB_PER_SLOT, real_bit_idx=None) -> list[float]:

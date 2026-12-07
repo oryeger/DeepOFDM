@@ -66,9 +66,18 @@ MODE_SLOT = {"ekfcrc": 0, "ekfbp": 1, "ekfh": 2, "ekfht": 3, "ekfi": 4, "sgdsbp"
              "frz=n": 0, "frz=sc": 5, "frz=fc2": 6, "frz=fc1": 2, "frz=fc3": 3, "frz=f": 4,
              "frz=a": 7, "frz=so": 1}
 # (name, CSV kind, y scale, aggregation). "mean": mean over each CSV's rows (groups), then over seeds.
+# ECE (_ece.csv companions, same column layout as _mi.csv) is drawn as a 4th panel only when the
+# compared runs have ECE files - see make_figure; table_rows likewise adds <mode>_ECE columns only then.
 METRICS = [("BLER", "_bler", "log", "mean"), ("MI", "_mi", "linear", "mean"),
-           ("BER", "", "log", "mean")]
-NAME_RE = re.compile(r"^(\d{8}_\d{4})_(.*)_s=(\d+)_SNR=(-?\d+)(_bler|_mi)?\.csv$")
+           ("BER", "", "log", "mean"), ("ECE", "_ece", "log", "mean")]
+NAME_RE = re.compile(r"^(\d{8}_\d{4})_(.*)_s=(\d+)_SNR=(-?\d+)(_bler|_mi|_ece)?\.csv$")
+
+
+def _metrics_present(data, modes):
+    """METRICS minus ECE when no mode has an ECE point (runs from before _ece.csv existed)."""
+    return [m for m in METRICS if m[0] != "ECE" or any(data[md]["ECE"] for md in modes)]
+
+
 # Per seed, fill SNRs that other seeds of the same curve have but this seed is missing - interior
 # gaps only (between this seed's own first and last SNR; never extrapolated), before averaging, so
 # neighbouring points don't average different seed subsets. log10 interpolation for BLER/BER (linear
@@ -440,7 +449,7 @@ def table_rows(agg):
     for s in grid:
         row = {"SNR": s, f"{ref_name}_BLER": data[modes[0]]["BLER"].get(s, (np.nan,) * 3)[1]}
         for mode in modes:
-            for met, *_ in METRICS:
+            for met, *_ in _metrics_present(data, modes):
                 row[f"{mode}_{met}"] = data[mode][met].get(s, (np.nan,) * 3)[0]
         rows.append(row)
     return rows
@@ -474,8 +483,9 @@ def make_figure(store, chosen, modes, title, out, seeds=None, table=False, snr_r
     grid = sorted({s for m in data.values() for d in m.values() for s in d})
     step = min(np.diff(grid)) if len(grid) > 1 else 0
     slot = mode_slots(all_modes)
-    fig, axes = plt.subplots(1, len(METRICS), figsize=(6 * len(METRICS), 5.4))
-    for ax, (met, _, scale, _) in zip(axes, METRICS):
+    mets = _metrics_present(data, modes)
+    fig, axes = plt.subplots(1, len(mets), figsize=(6 * len(mets), 5.4))
+    for ax, (met, _, scale, _) in zip(axes, mets):
         ref = data[modes[0]][met]
         lab = ref_name
         if met == "BLER":

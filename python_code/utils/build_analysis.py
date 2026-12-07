@@ -22,7 +22,7 @@ What it does, given experiment tag <tag>:
   5. Runs compare_track_modes.make_figure() once per unique configuration that was run with
      several tracking modes and/or freeze scopes (t=<mode>, frz=<scope>; configs are grouped by
      every token except the tracking-mode family CMP_FAMILY and CMP_AXES), overlaying all of its
-     modes / freeze scopes on one BLER/MI/BER figure,
+     modes / freeze scopes on one BLER/MI/BER figure (+ a 4th ECE panel when _ece.csv files exist),
      and writes the per-SNR table behind each such section (all its modes) as compare_*.csv -
      the input of escnn_matlab\\master_plot_trk_bler_paper.m (seed-averaged: compare_avg_<i>.csv).
   6. Writes <tag>.html: Part 0 = tracking-mode comparisons, Part 1 = curves, Part 2 = histogram
@@ -53,7 +53,7 @@ def base_csvs(tag):
     out = set()
     for p in glob.glob(os.path.join(SCRATCH, f"*_{tag}_s=*_SNR=*.csv")):
         n = os.path.basename(p)
-        if n.endswith("_mi.csv"):
+        if n.endswith("_mi.csv") or n.endswith("_ece.csv"):
             continue
         if n.endswith("_bler.csv"):
             n = n[:-len("_bler.csv")] + ".csv"
@@ -613,7 +613,9 @@ def _build_one(tag, name, keys, out_dir=None):
     if cmp_html:
         html.append(f"<h1>{name} &mdash; Part 0: tracking-mode comparisons (ESCNN, all modes per configuration)</h1>")
         html += cmp_html
-    html.append(f"<h1>{name} &mdash; Part 1: BLER / MI / {third_panel} curves</h1>")
+    # 4th panel (plot_multiple_csvs / compare_track_modes) when the runs wrote _ece.csv companions
+    has_ece = any(glob.glob(os.path.join(SCRATCH, f"*_{k}_SNR=*_ece.csv")) for k in keys)
+    html.append(f"<h1>{name} &mdash; Part 1: BLER / MI / {third_panel}{' / ECE' if has_ece else ''} curves</h1>")
 
     failed, copied = [], 0
     seen_mat_targets = {}

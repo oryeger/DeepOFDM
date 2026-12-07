@@ -31,6 +31,7 @@ from python_code.utils.probs_utils import skip_indices
 from python_code.utils.constants import (TRAIN_PERCENTAGE, GENIE_CFO, DMRS_NUM_PAYLOAD_SYMB,
                                          FFT_size, FIRST_CP, CP, NUM_SYMB_PER_SLOT, NUM_SAMPLES_PER_SLOT)
 from python_code.coding.dmrs_pilots import lmmse_equalize_with_H, lmmse_equalize_mmse, genie_ici_noise_var
+from python_code.detectors.mici.mici_equalizer import mici_equalize
 
 import pandas as pd
 
@@ -1116,6 +1117,17 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
         # more slots (and more wall-clock-equivalent symbols) than an equal-sized legacy run.
         chanestmode = getattr(conf, 'chanestmode', 'legacy')
         payload_symb_per_slot = DMRS_NUM_PAYLOAD_SYMB if chanestmode == 'dmrs' else NUM_SYMB_PER_SLOT
+        # mici_k: number of subcarriers MICI (detectors/mici) combines per detected symbol.
+        # 1 = regular per-RE LMMSE. > 1 (odd) = MICI replaces LMMSE (chanestmode='dmrs' only: the
+        # legacy LS-residual noise_var already contains the ICI, which MICI models explicitly).
+        mici_k = int(getattr(conf, 'mici_k', 1))
+        if mici_k > 1:
+            if chanestmode != 'dmrs':
+                raise ValueError(f"mici_k={mici_k} requires chanestmode='dmrs' (got '{chanestmode}')")
+            if mici_k % 2 == 0:
+                raise ValueError(f"mici_k={mici_k} must be odd (K = 2Q+1 subcarriers centered on the detected one)")
+            print(f"[mici] MICI replaces LMMSE: K={mici_k} subcarriers per detected symbol, genie cfo={conf.cfo}",
+                  flush=True)
         pilot_size = get_next_divisible(conf.pilot_size, num_bits_pilot * payload_symb_per_slot * 3) # The 3 is for the possible 64QAM->16QAM->QPSK
         pilot_chunk = int(pilot_size / num_bits_pilot)
 
@@ -1138,7 +1150,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                                               n_users=n_users)
 
         (transmitted_words, received_words, received_words_ce, hs, s_orig_words, received_words_clean,
-         h_est_words, noise_var_est_words) = channel_dataset.__getitem__(
+         h_est_words, noise_var_est_words, noise_var_thermal_words) = channel_dataset.__getitem__(
             noise_var_list=[noise_var], num_bits_pilot=num_bits_pilot, num_bits_data=num_bits_data, n_users
             =n_users, mod_data=mod_data, ldpc_k=ldpc_k, ldpc_n=ldpc_n)
 
@@ -1157,6 +1169,8 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
             # broadcast to rx's own symbol length - see MIMOChannel._transmit). None in legacy mode.
             H_dmrs_est = h_est_words[block_ind] if h_est_words is not None else None
             noise_var_dmrs_est = noise_var_est_words[block_ind] if noise_var_est_words is not None else None
+            # Thermal-only sigma^2 (no genie ICI term) - MICI's noise variance (conf.mici_k > 1)
+            noise_var_dmrs_thermal = noise_var_thermal_words[block_ind] if noise_var_thermal_words is not None else None
 
             NUM_SLOTS = int(s_orig.shape[0] / NUM_SYMB_PER_SLOT)
             # chanestmode='dmrs': this compensation already happened inside MIMOChannel._transmit,
@@ -1382,8 +1396,15 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                     # per-symbol branch) - feeds LMMSE's reported metrics and ESCNN's
                     # augmentation input directly, no group-boundary loop needed here.
                     H_re = H_dmrs_est[:, re, :, :]
-                    # MMSE-correct regularizer (sigma^2/Es) - see lmmse_equalize_mmse.
-                    equalized, postEqSINR = lmmse_equalize_mmse(H_re, rx_c, noise_var_dmrs_est, re, mod_data)
+                    if mici_k > 1:
+                        # MICI (windowed MMSE ICI suppression, detectors/mici) replaces LMMSE: same
+                        # outputs, so everything downstream is unchanged. Thermal sigma^2 only - it
+                        # models the ICI itself, the genie ICI term in noise_var_dmrs_est would double-count it.
+                        equalized, postEqSINR = mici_equalize(H_dmrs_est, rx_c, noise_var_dmrs_thermal, re,
+                                                              mod_data, mici_k)
+                    else:
+                        # MMSE-correct regularizer (sigma^2/Es) - see lmmse_equalize_mmse.
+                        equalized, postEqSINR = lmmse_equalize_mmse(H_re, rx_c, noise_var_dmrs_est, re, mod_data)
                     H = H_re[0]                    # representative single matrix (constant within
                     noise_var = noise_var_dmrs_est[0]  # group 0) for Sphere/accumulator/debug below
                 else:

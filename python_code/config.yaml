@@ -95,6 +95,7 @@ encode_pilots: True  # CRC+LDPC-encode the pilot region (slot-wise, same layout 
 save_llrs: False  # Save all LLRs per SNR point to HDF5 (float16 + gzip)
 separate_pilots: True
 chanestmode: 'legacy'  # 'legacy': dedicated whole-block genie pilot region (today's CE, unchanged). 'dmrs': embedded in-slot DMRS CE matching ekf.py's own scheme (see coding/dmrs_pilots.py) - LMMSE/ESCNN/Sphere only, JointLLR unaffected
+mici_k: 1  # MICI (detectors/mici, windowed MMSE ICI suppression, Cai & Giannakis 2003): number of subcarriers K combined per detected symbol. 1 = regular per-RE LMMSE. >1 (odd, e.g. 3 or 7) = MICI replaces LMMSE, with genie cfo and thermal-only noise_var (no genie ICI term). chanestmode='dmrs' only
 
 # ESCNN train/test transfer (run 1 trains+saves under one config; run 2 loads+tests under another)
 save_escnn_weights: False  # Save trained ESCNN weights to Scratchpad/<params>_<tag>.pt (no date/time, same params as the CSV filename)

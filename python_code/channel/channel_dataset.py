@@ -56,9 +56,11 @@ class ChannelModelDataset(Dataset):
         h_est_full = (np.empty((self.blocks_num, ofdm_sym_num, self.num_res, conf.n_ants, n_users), dtype=np.complex128)
                       if chanestmode == 'dmrs' else None)
         noise_var_est_full = np.empty((self.blocks_num, ofdm_sym_num), dtype=np.float64) if chanestmode == 'dmrs' else None
+        # Thermal-only sigma^2 (no genie ICI term) - for MICI (conf.mici_k > 1), see MIMOChannel._transmit
+        noise_var_thermal_full = np.empty((self.blocks_num, ofdm_sym_num), dtype=np.float64) if chanestmode == 'dmrs' else None
         # accumulate words until reaches desired number
         for index in range(self.blocks_num):
-            tx, h, rx, rx_ce, s_orig, rx_clean, H_est, noise_var_est = self.channel_type._transmit_and_detect(
+            tx, h, rx, rx_ce, s_orig, rx_clean, H_est, noise_var_est, noise_var_thermal = self.channel_type._transmit_and_detect(
                 noise_var, self.num_res, index, n_users, mod_data, ldpc_k, ldpc_n, pilot_data_ratio)
             # accumulate
             tx_full[index] = tx
@@ -70,20 +72,23 @@ class ChannelModelDataset(Dataset):
             if chanestmode == 'dmrs':
                 h_est_full[index] = H_est
                 noise_var_est_full[index] = noise_var_est
+                noise_var_thermal_full[index] = noise_var_thermal
 
-        database.append((tx_full, rx_full, rx_ce_full, h_full, s_orig_full, rx_clean_full, h_est_full, noise_var_est_full))
+        database.append((tx_full, rx_full, rx_ce_full, h_full, s_orig_full, rx_clean_full, h_est_full, noise_var_est_full,
+                         noise_var_thermal_full))
 
     def __getitem__(self, noise_var_list: List[float], num_bits_pilot: int, num_bits_data: int, n_users: int, mod_data: int, ldpc_k: int, ldpc_n: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         database = []
         for noise_var in noise_var_list:
             self.get_snr_data(noise_var, database, num_bits_pilot, num_bits_data, n_users, mod_data, ldpc_k, ldpc_n)
-        tx, rx, rx_ce, h, s_orig, rx_clean, h_est, noise_var_est = (
+        tx, rx, rx_ce, h, s_orig, rx_clean, h_est, noise_var_est, noise_var_thermal = (
             None if arrays[0] is None else np.concatenate(arrays) for arrays in zip(*database))
         tx, rx, rx_ce, h , s_orig, rx_clean = torch.Tensor(tx).to(device=DEVICE), torch.from_numpy(rx).to(device=DEVICE), torch.from_numpy(rx_ce).to(device=DEVICE), torch.from_numpy(
             h).to(device=DEVICE), torch.from_numpy(s_orig).to(device=DEVICE), torch.from_numpy(rx_clean).to(device=DEVICE)
         h_est = torch.from_numpy(h_est).to(device=DEVICE) if h_est is not None else None
         noise_var_est = torch.from_numpy(noise_var_est).to(device=DEVICE) if noise_var_est is not None else None
-        return tx, rx, rx_ce, h, s_orig, rx_clean, h_est, noise_var_est
+        noise_var_thermal = torch.from_numpy(noise_var_thermal).to(device=DEVICE) if noise_var_thermal is not None else None
+        return tx, rx, rx_ce, h, s_orig, rx_clean, h_est, noise_var_est, noise_var_thermal
 
     def __len__(self):
         return self.block_length

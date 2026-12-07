@@ -289,7 +289,7 @@ class MIMOChannel:
 
         s_orig = np.transpose(s_orig, (1, 0, 2))
 
-        H_est, noise_var_est = None, None
+        H_est, noise_var_est, noise_var_thermal = None, None, None
         if chanestmode == 'dmrs':
             # Genie CFO compensation (same math/ordering as evaluate.py's own inline GENIE_CFO
             # block, which normally runs on the caller side after this function returns) must
@@ -323,6 +323,9 @@ class MIMOChannel:
             total_payload_symbols = num_slots_dmrs * DMRS_NUM_PAYLOAD_SYMB
             H_est = np.zeros((total_payload_symbols, num_res, conf.n_ants, n_users), dtype=complex)
             noise_var_est = np.zeros(total_payload_symbols, dtype=float)
+            # Thermal-only sigma^2 (nv_group, without the genie ICI term) - for MICI (conf.mici_k > 1),
+            # which models the ICI explicitly and would double-count it with noise_var_est.
+            noise_var_thermal = np.zeros(total_payload_symbols, dtype=float)
             estimate_nv = not getattr(conf, 'override_noise_var', False)
             slots_per_group = max(1, int(getattr(conf, 'slots_per_group', 1)))
             payload_pos = 0
@@ -340,6 +343,7 @@ class MIMOChannel:
                 nv_group = est['noise_var_est'] if estimate_nv else noise_var
                 ici_nv = genie_ici_noise_var(H_group, mod_data)
                 noise_var_est[payload_pos:payload_pos + group_payload_count] = nv_group + ici_nv
+                noise_var_thermal[payload_pos:payload_pos + group_payload_count] = nv_group
                 if group_start == 0:
                     print(f"[dmrs-ce] cfo={conf.cfo} noise_var={float(nv_group):.4e} dd_window_ns="
                           + ",".join(f"u{u}:{w * 1e9:.0f}" for u, w in sorted(est.get('dd_window_s', {}).items())),
@@ -353,11 +357,11 @@ class MIMOChannel:
             s_orig = s_orig[payload_rows]
             rx_ce = rx_ce[:, payload_rows] if not conf.separate_pilots else rx_ce[payload_rows]
 
-        return tx, rx, rx_ce, s_orig, rx_clean, H_est, noise_var_est
+        return tx, rx, rx_ce, s_orig, rx_clean, H_est, noise_var_est, noise_var_thermal
 
     def _transmit_and_detect(self, noise_var: float, num_res: int, index: int, n_users: int, mod_data: int, ldpc_k: int, ldpc_n: int, pilot_data_ratio: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         # get channel values
         h = SEDChannel.calculate_channel(conf.n_ants, n_users, num_res)
-        tx, rx, rx_ce, s_orig, rx_clean, H_est, noise_var_est = self._transmit(
+        tx, rx, rx_ce, s_orig, rx_clean, H_est, noise_var_est, noise_var_thermal = self._transmit(
             h, noise_var, num_res, n_users, mod_data, ldpc_k, ldpc_n, pilot_data_ratio)
-        return tx, h, rx, rx_ce, s_orig, rx_clean, H_est, noise_var_est
+        return tx, h, rx, rx_ce, s_orig, rx_clean, H_est, noise_var_est, noise_var_thermal

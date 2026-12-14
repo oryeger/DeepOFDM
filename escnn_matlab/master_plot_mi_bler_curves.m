@@ -47,6 +47,15 @@ snr_xlim         = [15, 35];      % SNR axis range for both subplots ([] = full 
 snr_xtick_step   = 5;             % labelled SNR tick spacing in dB ([] = MATLAB default)
 snr_xminor_step  = 1;             % unlabelled minor SNR tick spacing in dB ([] = none)
 seeds            = [];            % use only these seeds, e.g. one seed for a per-seed plot ([] = all)
+trn              = [];            % use only runs with #TRN=<trn> ([] = all; a curve mixing #TRN values is refused)
+fill_missing     = false;         % true = fill each seed's missing SNRs before averaging (log BLER, linear MI); false = drop them
+no_aug_mats      = {};            % .mat names (column 4 of curves) drawn unaugmented only, e.g. {'mici'} ({} = all curves get both)
+
+% ---- MI zoom inset (left subplot only) - same as master_plot_mi_bler_zip.m ----
+mi_zoom_enable   = false;
+mi_zoom_xlim     = [35, 40];
+mi_zoom_ylim     = [0.81, 0.86];
+mi_zoom_position = [0.11, 0.65, 0.26, 0.30];
 % ----------------------------
 
 if exist('curves_cfg', 'var')
@@ -73,10 +82,28 @@ end
 if ~isempty(seeds)
     cmd = [cmd, ' --seeds', sprintf(' %d', seeds)];
 end
+if ~isempty(trn)
+    cmd = [cmd, sprintf(' --trn %d', trn)];
+end
+if fill_missing
+    cmd = [cmd, ' --fill-missing'];
+end
 fprintf('Running: %s\n', cmd);
 status = system(cmd);
 if status ~= 0
     error('make_mats_from_curves.py failed (status %d).', status);
+end
+
+% ---- Curves drawn unaugmented only: drop their augmented fields from the .mat ----
+% (plot_mi_set / plot_bler_set draw an aug curve only when its field exists)
+for c = 1:numel(no_aug_mats)
+    mat_file = fullfile(dir_path, [no_aug_mats{c}, '.mat']);
+    S = load(mat_file);
+    fn = fieldnames(S);
+    drop = fn(~cellfun(@isempty, regexp(fn, '(?<!no)_aug|escnn', 'once')));
+    S = rmfield(S, drop);
+    save(mat_file, '-struct', 'S');
+    fprintf('no_aug_mats: %s -> removed %s\n', no_aug_mats{c}, strjoin(drop', ', '));
 end
 
 fprintf('Plotting MI + BLER from: %s\n', dir_path);
@@ -205,6 +232,10 @@ for d = 1:2
     ax(d).Position = [pos(1), pos(2)+shrink_amt, pos(3), pos(4)-shrink_amt];
 end
 
+if mi_zoom_enable
+    add_mi_zoom_inset(ax(1), mi_zoom_xlim, mi_zoom_ylim, mi_zoom_position);
+end
+
 % ---- Export ----
 out_name = fullfile(out_dir, [out_base_name, '_mi_bler']);
 print(fig, [out_name, '.eps'], '-depsc', '-painters');
@@ -219,3 +250,57 @@ if export_pdf
 end
 savefig(fig, [out_name, '.fig']);
 fprintf('Saved %s.{eps,fig}\n', out_name);
+
+% =========================================================
+% Local functions (add_mi_zoom_inset copied unchanged from master_plot_mi_bler_zip.m)
+% =========================================================
+
+function add_mi_zoom_inset(ax_mi, zoom_xlim, zoom_ylim, inset_pos_norm)
+    parent_fig = ancestor(ax_mi, 'figure');
+    delete(findobj(parent_fig, 'Tag', 'mi_zoom_inset'));
+    delete(findobj(ax_mi,      'Tag', 'mi_zoom_rect'));
+    delete(findall(parent_fig, 'Tag', 'mi_zoom_connector'));
+
+    ax_pos = ax_mi.Position;
+    inset_pos_fig = [ax_pos(1) + inset_pos_norm(1) * ax_pos(3), ...
+                     ax_pos(2) + inset_pos_norm(2) * ax_pos(4), ...
+                     inset_pos_norm(3) * ax_pos(3), ...
+                     inset_pos_norm(4) * ax_pos(4)];
+    inset_ax = axes('Parent', parent_fig, 'Position', inset_pos_fig);
+    inset_ax.Tag = 'mi_zoom_inset';
+    mi_lines = findobj(ax_mi, 'Type', 'line');
+    if ~isempty(mi_lines)
+        copyobj(mi_lines, inset_ax);
+    end
+    xlim(inset_ax, zoom_xlim);
+    ylim(inset_ax, zoom_ylim);
+    set(inset_ax, 'Box', 'on', 'XMinorTick', 'on', 'YMinorTick', 'on', ...
+                  'Color', [1 1 1], 'FontSize', 6);
+    set(inset_ax, 'YTick', [zoom_ylim(1), zoom_ylim(2)]);
+    grid(inset_ax, 'on');
+
+    rectangle(ax_mi, ...
+        'Position',  [zoom_xlim(1), zoom_ylim(1), diff(zoom_xlim), diff(zoom_ylim)], ...
+        'EdgeColor', 'k', 'LineStyle', '-', 'LineWidth', 0.8, 'Tag', 'mi_zoom_rect');
+
+    drawnow;
+    ax_pos    = double(ax_mi.Position);
+    inset_pos = double(inset_ax.Position);
+    main_xlim = double(ax_mi.XLim);
+    main_ylim = double(ax_mi.YLim);
+    zoom_xlim = double(zoom_xlim);
+    zoom_ylim = double(zoom_ylim);
+
+    zoom_tl_x = ax_pos(1) + (zoom_xlim(1) - main_xlim(1)) / diff(main_xlim) * ax_pos(3);
+    zoom_tl_y = ax_pos(2) + (zoom_ylim(2) - main_ylim(1)) / diff(main_ylim) * ax_pos(4);
+    zoom_br_x = ax_pos(1) + (zoom_xlim(2) - main_xlim(1)) / diff(main_xlim) * ax_pos(3);
+    zoom_br_y = ax_pos(2) + (zoom_ylim(1) - main_ylim(1)) / diff(main_ylim) * ax_pos(4);
+
+    figure(parent_fig);
+    ann1 = annotation('line', [zoom_tl_x, inset_pos(1)], [zoom_tl_y, inset_pos(2) + inset_pos(4)], ...
+                      'Color', 'k', 'LineWidth', 1);
+    ann1.Tag = 'mi_zoom_connector';
+    ann2 = annotation('line', [zoom_br_x, inset_pos(1) + inset_pos(3)], [zoom_br_y, inset_pos(2)], ...
+                      'Color', 'k', 'LineWidth', 1);
+    ann2.Tag = 'mi_zoom_connector';
+end

@@ -9,15 +9,22 @@ averaging in plot_multiple_csvs.plot_csvs are reused, not re-implemented). The
 differences:
   - a curve selects one detector AND one ip value (_ip_<0|1>_ in the file name),
     so CBSD (ip=0) and RBSD (ip=1) from the same archive are separate curves
-  - no --fill-missing: per curve, only SNRs that every seed has are kept, so
-    every plotted point is an all-seed average (no interpolation). Dropped
+  - default (no --fill-missing): per curve, only SNRs that every seed has are
+    kept, so every plotted point is an all-seed average (no interpolation).
+    Dropped (seed, SNR) points are printed.
+  - --fill-missing (opt-in): keep every SNR any seed has, and fill each seed's
+    missing SNRs before averaging with plot_multiple_csvs' existing
+    FILL_ALL_MISSING_PER_SEED (log10 for BER/BLER, linear for MI). Filled
     (seed, SNR) points are printed.
+  - --trn N: use only runs with #TRN=N. Without it, a curve whose CSVs mix
+    several #TRN values is refused (they would be treated as duplicate runs).
   - all curves must have the same seed set (refuses to compare curves that
     average different seeds)
 
 Usage:
   python make_mats_from_curves.py <work_dir> <mat_out_dir>
          --curve <archive.gz> <DET> <ip> <mat_name> [--curve ...]
+         [--seeds ...] [--trn N] [--fill-missing]
   DET in LMMSE / SPHERE / DEEPRX / DEEPSIC
 """
 import argparse
@@ -33,6 +40,7 @@ sys.path.insert(0, REPO_UTILS)
 from make_mats_from_archive import NAME_RE, DETECTORS, _long  # noqa: E402
 
 IP_RE = re.compile(r"_ip_(\d+)_")
+TRN_RE = re.compile(r"_#TRN=(\d+)_")
 
 
 def _extract(archive, extract_dir):
@@ -53,6 +61,10 @@ def main():
                     metavar=("ARCHIVE", "DET", "IP", "MAT_NAME"))
     ap.add_argument("--seeds", type=int, nargs="+", default=None,
                     help="use only these seeds (e.g. a per-seed plot); default: all seeds in the archives")
+    ap.add_argument("--trn", type=int, default=None,
+                    help="use only runs with #TRN=<this>; default: all, but a curve mixing #TRN values is refused")
+    ap.add_argument("--fill-missing", action="store_true",
+                    help="fill each seed's missing SNRs (FILL_ALL_MISSING_PER_SEED) instead of dropping them")
     args = ap.parse_args()
 
     # ---- 1. extract each archive once ----
@@ -72,6 +84,7 @@ def main():
     for archive, det, ip, mat_name in args.curve:
         src_dir, files = extracted[archive]
         sel = []
+        trns = set()
         table = {}   # seed -> kind -> set(snr)
         for f in files:
             m = NAME_RE.search(f)
@@ -83,13 +96,21 @@ def main():
             seed, snr, kind = int(m.group(2)), int(m.group(3)), (m.group(4) or "_ber")
             if args.seeds is not None and seed not in args.seeds:
                 continue
+            mt = TRN_RE.search(f)
+            trn = int(mt.group(1)) if mt else None
+            if args.trn is not None and trn != args.trn:
+                continue
+            trns.add(trn)
             table.setdefault(seed, {}).setdefault(kind, set()).add(snr)
             sel.append((f, seed, snr))
             c = re.search(r"_cfo=([\d.]+)_", f)
             if c:
                 cfos.add(float(c.group(1)))
         if not sel:
-            raise RuntimeError(f"{mat_name}: no CSVs for det={det} ip={ip} in {archive}")
+            raise RuntimeError(f"{mat_name}: no CSVs for det={det} ip={ip} in {archive}"
+                               + ("" if args.trn is None else f" with #TRN={args.trn}"))
+        if len(trns) > 1:
+            raise RuntimeError(f"{mat_name}: CSVs mix #TRN values {sorted(trns, key=str)} - pass --trn to pick one")
 
         seeds = sorted(table)
         if ref_seeds is None:
@@ -106,10 +127,13 @@ def main():
         for seed, by_kind in sorted(table.items()):
             have = set.intersection(*[by_kind.get(k, set()) for k in ("_ber", "_bler", "_mi")])
             missing = sorted(set(all_snrs) - have)
-            if missing:
+            if missing and args.fill_missing:
+                print(f"[FILL] {mat_name} ({det} ip={ip}): seed {seed} lacks SNR {missing} "
+                      f"-> filled for this seed before averaging")
+            elif missing:
                 print(f"[DROP] {mat_name} ({det} ip={ip}): seed {seed} lacks SNR {missing} "
                       f"-> those SNRs are dropped from this curve for all seeds")
-        common = sorted(common)
+        common = sorted(all_snrs if args.fill_missing else common)
         print(f"[INFO] {mat_name} ({det} ip={ip}, {os.path.basename(archive)}): seeds {seeds}, "
               f"{len(common)} SNRs {common[0]}..{common[-1]}"
               + ("" if len(common) == common[-1] - common[0] + 1 else
@@ -124,7 +148,12 @@ def main():
             if len(stamps) > 1:
                 print(f"[WARN] {mat_name} seed {seed} SNR {snr}: {len(stamps)} runs {stamps} -> using {stamps[0]}")
 
-        plans.append((det, mat_name, src_dir, [f for f, seed, snr in sel if snr in common]))
+        # fill only curves that have gaps: the fill also zero-locks a seed's tail after its
+        # first observed 0, which would alter measured points of a complete curve
+        has_gaps = any(set(all_snrs) - set.intersection(*[bk.get(k, set()) for k in ("_ber", "_bler", "_mi")])
+                       for bk in table.values())
+        plans.append((det, mat_name, src_dir, [f for f, seed, snr in sel if snr in common],
+                      args.fill_missing and has_gaps))
 
     if len(cfos) > 1:
         raise RuntimeError(f"Curves mix several CFO values {sorted(cfos)} - one figure needs one CFO")
@@ -133,8 +162,13 @@ def main():
     import plot_multiple_csvs as pmc
     import matplotlib.pyplot as plt
     plt.show = lambda *a, **k: None          # plot_csvs calls plt.show() before savemat
+    grid0, fill0 = pmc.USE_FULL_INTEGER_SNR_GRID, pmc.FILL_ALL_MISSING_PER_SEED
     os.makedirs(args.mat_out_dir, exist_ok=True)
-    for det, mat_name, src_dir, keep in plans:
+    for det, mat_name, src_dir, keep, fill in plans:
+        # existing per-seed fill in plot_multiple_csvs; it needs the integer SNR grid
+        # (the module ties the two flags at import time, so set both per curve here)
+        pmc.FILL_ALL_MISSING_PER_SEED = fill or fill0
+        pmc.USE_FULL_INTEGER_SNR_GRID = fill or grid0
         cdir = os.path.join(args.work_dir, "csv_curve_" + mat_name)
         if os.path.isdir(cdir):
             shutil.rmtree(_long(cdir))

@@ -475,16 +475,6 @@ def _build_escnn_filename_suffix(chan_text, mod_text, train_samples, n_users, ep
     title_string = title_string + '_wd=' + str(getattr(conf, 'escnn_weight_decay', 0.0))
     title_string = title_string + '_iqg=' + str(getattr(conf, 'iqmm_gain', 0))
     title_string = title_string + '_iqp=' + str(getattr(conf, 'iqmm_phase', 0))
-    # Input/architecture ablation (reviewers #11/#23): tagged only when not the default, so
-    # existing weight/CSV names and hashes are unchanged.
-    if getattr(conf, 'esllrsy', False):
-        title_string = title_string + '_esllrsy'
-    elif getattr(conf, 'esllrs', False):
-        title_string = title_string + '_esllrs'
-    if conf.no_probs:
-        title_string = title_string + '_in=y'
-    elif getattr(conf, 'no_samples', False):
-        title_string = title_string + '_in=llr'
     return title_string
 
 

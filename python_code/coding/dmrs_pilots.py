@@ -42,6 +42,10 @@ DMRS_EPRE_OFFSET_DB = 3.0
 # Successive-cancellation passes after the pairwise FD-OCC pass (n_users==4 only) - see
 # estimate_channel_from_dmrs. 2 vs 4 passes differ by <1 dB NMSE (utils/dmrs_ce_diag.py).
 DMRS_OCC_SIC_ITERS = 2
+# ICI-aware SIC passes, run AFTER the regular FD-OCC SIC above - only when estimate_channel_from_dmrs
+# runs with conf.mici_k > 1 and conf.cfo != 0 (MICI runs). 3 passes reach the
+# converged NMSE to within ~0.5 dB (ClaudeMisc mici_diag_ce.py, TDL-C 300 ns, 16QAM, cfo=0.15).
+DMRS_ICI_SIC_ITERS = 3
 
 # 3GPP 38.901 Tables 7.7.2-1..5: last-path delay of TDL-A..E in units of the RMS delay spread.
 # Used only for the fallback delay-domain window (no noise estimate available - see
@@ -345,7 +349,12 @@ def _mirror_dd_interpolate(p: np.ndarray, pos: np.ndarray, num_res: int, sigma2_
 def estimate_channel_from_dmrs(rx_dmrs: torch.Tensor, known_tx: dict, n_ants: int, num_res: int,
                                 n_users: int, return_untruncated: bool = False,
                                 estimate_noise_var: bool = False):
-    """Per user, per antenna: LS+deocc at each DMRS pilot position (averaged over every DMRS
+    """MICI runs (conf.mici_k > 1) with conf.cfo != 0 only: after the regular FD-OCC SIC below, runs
+    DMRS_ICI_SIC_ITERS extra passes of _ici_aware_sic (pilot ICI cancelled with the genie conf.cfo
+    instead of being treated as noise). n_users == 4 (occ_active) only. With mici_k == 1 (regular
+    LMMSE) or cfo == 0 this function is unchanged.
+
+    Per user, per antenna: LS+deocc at each DMRS pilot position (averaged over every DMRS
     occasion in the region - e.g. the two in-slot symbols x every slot in a group), then an IFFT
     delay-domain denoise/interpolate to fill every RE. Returns (num_res, n_ants, n_users)
     complex128, replacing what a dedicated-calibration-slot ChannelEstimate used to produce.
@@ -502,6 +511,17 @@ def estimate_channel_from_dmrs(rx_dmrs: torch.Tensor, known_tx: dict, n_ants: in
                                                                     c_cap=res.size // 2 - 1)
                 dd_window_s[u] = c_bins * bin_w
 
+    if int(getattr(conf, 'mici_k', 1)) > 1 and conf.cfo != 0:
+        if all(info['occ_active'] for info in known_tx.values()):
+            nv_rx_all = (float(np.mean(noise_var_terms)) * dof_corr
+                         if (noise_var_terms and dof_corr is not None) else None)
+            H = _ici_aware_sic(H, rx_np, known_tx, num_res, n_users, num_occ, nv_rx_all, delta_f, dd_window_s)
+        elif not getattr(_ici_aware_sic, 'fallback_printed', False):
+            # n_users 1/2 (no FD-OCC): ICI-aware SIC not validated there -> regular CE, as before.
+            print(f"[dmrs-ce] ICI-aware SIC skipped (n_users={n_users}, validated for 4 only) - "
+                  f"regular DMRS CE", flush=True)
+            _ici_aware_sic.fallback_printed = True
+
     result = {'H': torch.from_numpy(H), 'dd_window_s': dd_window_s}
     if return_untruncated:
         result['H_untrunc'] = torch.from_numpy(H_untrunc)
@@ -509,6 +529,57 @@ def estimate_channel_from_dmrs(rx_dmrs: torch.Tensor, known_tx: dict, n_ants: in
         result['noise_var_est'] = (float(np.mean(noise_var_terms)) * dof_corr
                                    if (noise_var_terms and dof_corr is not None) else 0.0)
     return result
+
+
+def _ici_aware_sic(H: np.ndarray, rx_np: np.ndarray, known_tx: dict, num_res: int, n_users: int,
+                   num_occ: int, nv_rx_all, delta_f: float, dd_window_s: dict) -> np.ndarray:
+    """ICI-aware generalization of estimate_channel_from_dmrs's FD-OCC SIC (MICI runs only:
+    conf.mici_k > 1 and conf.cfo != 0, gated there). With the CFO applied before the multipath channel (SEDChannel), after
+    the genie per-symbol derotation a DMRS RE b sees  y[b] = sum_u h_{b,u} q_u[b],  q_u = C p_u,
+    C = mici_coupling(num_res, conf.cfo) (genie). q_u is nonzero on EVERY RE, so the OCC partner no
+    longer cancels exactly and the two other-comb users leak in (~-12.6 dB at cfo=0.15).
+    Each pass (Jacobi, same as the FD-OCC SIC): for every user subtract all other users'
+    reconstructions h_v * q_v on its own comb REs, LS-divide by its own q_u, re-interpolate with
+    _mirror_dd_interpolate (same c_cap as the FD-OCC SIC). Pilot noise variance is thermal only:
+    the pilot ICI is cancelled here, not treated as noise (no _genie_pilot_ici_var term).
+    H in/out keeps estimate_channel_from_dmrs's convention (~ c(0) h, what LMMSE/MICI expect):
+    q_u already contains c(0), so the passes estimate h itself - divided by c(0) going in,
+    multiplied back coming out. At cfo == 0 (C = I) this is exactly the FD-OCC SIC with every
+    other user (the other comb contributes 0), but it is never called then."""
+    from python_code.detectors.mici.mici_equalizer import mici_coupling   # local: mici imports this module
+    if not all(info['occ_active'] for info in known_tx.values()):
+        raise ValueError("ICI-aware DMRS CE (mici_k > 1) is implemented for n_users == 4 (FD-OCC) only")
+    C = mici_coupling(num_res, float(conf.cfo))
+    c0 = C[0, 0]
+    P = np.zeros((num_res, n_users), dtype=complex)
+    own_res = {}
+    for u, info in known_tx.items():
+        rr = []
+        for re_a, re_b, val_a, val_b in info['entries']:
+            P[re_a, u] = val_a
+            rr.append(re_a)
+            if re_b is not None:
+                P[re_b, u] = val_b
+                rr.append(re_b)
+        own_res[u] = np.array(sorted(rr))
+    Q = C @ P                                                              # (num_res, n_users) leaked pilots
+    rx_mean = rx_np.mean(axis=0)                                           # (n_ants, num_res)
+    H = H / c0
+    for _ in range(DMRS_ICI_SIC_ITERS):
+        H_prev = H.copy()
+        for u in known_tx:
+            res = own_res[u]
+            resid = rx_mean[:, res].copy()                                 # (n_ants, M)
+            for v in known_tx:
+                if v != u:
+                    resid -= H_prev[res, :, v].T * Q[res, v][None, :]
+            p = (resid / Q[res, u][None, :]).T                             # (M, n_ants)
+            sigma2_p = (nv_rx_all * float(np.mean(1.0 / np.abs(Q[res, u]) ** 2)) / num_occ
+                        if nv_rx_all is not None else None)
+            H[:, :, u], c_bins, bin_w = _mirror_dd_interpolate(p, res.astype(float), num_res, sigma2_p,
+                                                                delta_f, c_cap=res.size // 2 - 1)
+            dd_window_s[u] = c_bins * bin_w
+    return H * c0
 
 
 def lmmse_equalize_with_H(H: torch.Tensor, rx_c: torch.Tensor, noise_var, re: int) -> Tuple[torch.Tensor, torch.Tensor]:

@@ -50,6 +50,9 @@ seeds            = [];            % use only these seeds, e.g. one seed for a pe
 trn              = [];            % use only runs with #TRN=<trn> ([] = all; a curve mixing #TRN values is refused)
 fill_missing     = false;         % true = fill each seed's missing SNRs before averaging (log BLER, linear MI); false = drop them
 no_aug_mats      = {};            % .mat names (column 4 of curves) drawn unaugmented only, e.g. {'mici'} ({} = all curves get both)
+aug_only_mats    = {};            % .mat names (column 4 of curves) drawn augmented only, e.g. to show one shared unaugmented curve ({} = all curves get both)
+legend_rename    = {};            % {label, new label; ...} applied to the final legend entries, e.g. {'k1 aug', 'LMMSE aug, kernel size 1'} ({} = none)
+bler_ylim        = [];            % BLER y-axis range, e.g. [1e-4, 1] ([] = automatic)
 
 % ---- MI zoom inset (left subplot only) - same as master_plot_mi_bler_zip.m ----
 mi_zoom_enable   = false;
@@ -119,6 +122,10 @@ markers_aug    = curves(:, 7);
 fillable_algs  = 1:n_curves;
 % ----------------------------------
 
+
+% ---- Curves drawn augmented only: delete their unaugmented lines ----
+aug_only_names = alg_names(ismember(alg_files, aug_only_mats));
+
 % ---- Create figure: MI left, BLER right ----
 fig = figure;
 if is_ppt
@@ -138,6 +145,8 @@ hold on; grid on;
     algs_to_plot, alg_colors, alg_names, alg_files, ...
     markers_no_aug, markers_aug, fillable_algs, ...
     plot_aug_iter_2, snr_pad_left_db, snr_cut_right_pts, snr_cut_left_pts);
+keep = ~ismember(regexprep(lbl_mi, ',?\s*r=0\.\d+', ''), aug_only_names);
+delete(handle(h_mi(~keep))); h_mi = h_mi(keep); lbl_mi = lbl_mi(keep);
 
 hold off;
 
@@ -163,6 +172,8 @@ hold on; grid on;
     algs_to_plot, alg_colors, alg_names, alg_files, ...
     markers_no_aug, markers_aug, fillable_algs, ...
     add_snr_target, plot_aug_iter_2, snr_pad_left_db, snr_cut_right_pts, snr_cut_left_pts);
+keep = ~ismember(regexprep(lbl_bler, ',?\s*r=0\.\d+', ''), aug_only_names);
+delete(handle(h_bler(~keep))); h_bler = h_bler(keep); lbl_bler = lbl_bler(keep);
 
 hold off;
 
@@ -174,6 +185,9 @@ else
     title(ax(2), 'Block Error Rate');
 end
 set(ax(2), 'YScale', 'log');
+if ~isempty(bler_ylim)
+    ylim(ax(2), bler_ylim);
+end
 xlabel(ax(2), 'SNR (dB)');
 ylabel(ax(2), 'BLER');
 set(ax(2), 'YMinorTick', 'on', 'Box', 'on');
@@ -201,7 +215,7 @@ end
 % ---- Shared legend below: row 1 = unaugmented, row 2 = augmented (curve order) ----
 legend_labels = regexprep(lbl_bler, ',?\s*r=0\.\d+', '');
 
-desired_order = [alg_names, strcat(alg_names, ' aug')];
+desired_order = [alg_names(~ismember(alg_files, aug_only_mats)), strcat(alg_names, ' aug')];
 reorder_idx = [];
 for k = 1:numel(desired_order)
     idx = find(strcmp(legend_labels, desired_order{k}), 1);
@@ -211,6 +225,10 @@ for k = 1:numel(desired_order)
 end
 h_bler        = h_bler(reorder_idx);
 legend_labels = legend_labels(reorder_idx);
+
+for r = 1:size(legend_rename, 1)
+    legend_labels(strcmp(legend_labels, legend_rename{r, 1})) = legend_rename(r, 2);
+end
 
 legend_args = {'Interpreter', 'none', 'Orientation', 'horizontal', 'NumColumns', n_curves};
 if is_ppt

@@ -660,7 +660,7 @@ def resolve_load_weights_snr():
 
 def resolve_auto_escnn_weights_tag():
     """
-    If conf.load_escnn_weights_tag == 'auto', search ../Scratchpad/weights for a saved ESCNN
+    If conf.load_escnn_weights_tag == 'auto' (or 'auto100', see below), search ../Scratchpad/weights for a saved ESCNN
     checkpoint matching the current channel_model, channel_seed, which_augment, n_users,
     n_ants, num_res, modulation (mod_pilot's modulation if set - the network's own architecture
     width - else mcs if set, else mod_data), iqmm_gain/iqmm_phase, cfo, and clip_percentage_in_tx
@@ -691,8 +691,19 @@ def resolve_auto_escnn_weights_tag():
     conf.load_escnn_weights_tag (in particular before ESCNNTrainer/ESCNN network construction,
     which reads it in __init__).
     """
-    if str(getattr(conf, 'load_escnn_weights_tag', '')).strip().lower() != 'auto':
+    load_mode = str(getattr(conf, 'load_escnn_weights_tag', '')).strip().lower()
+    if load_mode not in ('auto', 'auto100'):
         return
+    # 'auto100': same lookup as 'auto', but only for _%_100 checkpoints (every pilot a lower
+    # modulation, e.g. QPSK, inside a mod_pilot-sized network), run on this run's own data (e.g.
+    # 64QAM). Such a file is named by its lower training modulation, so the modulation check is
+    # skipped. A wrong network width still fails loudly at load_state_dict. 'auto' is unchanged.
+    auto100 = load_mode == 'auto100'
+    if auto100 and conf.save_escnn_weights:
+        # The save would name the file by this run's pct and modulation, so a model trained at
+        # _%_100 would later be picked up by 'auto' as a native one.
+        raise ValueError("load_escnn_weights_tag='auto100' with save_escnn_weights=True would save "
+                         "under the wrong pct/modulation - set save_escnn_weights: False.")
 
     weights_dir = os.path.abspath(os.path.join(os.getcwd(), '..', 'Scratchpad', 'weights'))
     all_pt_files = glob.glob(os.path.join(weights_dir, '*.pt'))
@@ -743,6 +754,7 @@ def resolve_auto_escnn_weights_tag():
     # at, which is this static per-run value. See resolve_effective_cfo()'s comment.
     cur_effective_cfo = resolve_effective_cfo(conf.cfo, num_bits_data)
     cur_clip = float(conf.clip_percentage_in_tx)
+    load_pct = 100 if auto100 else int(conf.make_64QAM_16QAM_percentage)
 
     matches = []
     # first failing check per rejected file, for the error message's near-miss report
@@ -768,11 +780,18 @@ def resolve_auto_escnn_weights_tag():
             ('n_ants', _num(r'_#ant?=(\d+)', name) == conf.n_ants, _num(r'_#ant?=(\d+)', name)),
             ('num_res', _num(r'#REs?=(\d+)', name) == conf.num_res, _num(r'#REs?=(\d+)', name)),
             ('augment', bool(augment_re.search(name)), None),
-            ('modulation', bool(mod_re.search(name)), None),
+            ('modulation', auto100 or bool(mod_re.search(name)), None),
             ('iqmm_gain', _num(r'_iqg=([^_]+)', name, float) == cur_iqmm_gain, _num(r'_iqg=([^_]+)', name, float)),
             ('iqmm_phase', _num(r'_iqp=([^_]+)', name, float) == cur_iqmm_phase, _num(r'_iqp=([^_]+)', name, float)),
             ('cfo', _num(r'_cfo=([^_]+)_', name, float) == cur_effective_cfo, _num(r'_cfo=([^_]+)_', name, float)),
             ('clip', file_clip is not None and file_clip == cur_clip, file_clip),
+            # make_64QAM_16QAM_percentage (the filename's _%_ token) must match this run's, so e.g. a 0%
+            # run never picks up weights from a 100% run (trained on a lower modulation only, inside a
+            # mod_pilot-sized network). A file without a _%_ token is treated as 0%. load_pct is this
+            # run's own pct, or 100 for 'auto100'.
+            ('pct', (_num(r'_%_(\d+)_', name) if _num(r'_%_(\d+)_', name) is not None else 0)
+                    == load_pct,
+             _num(r'_%_(\d+)_', name)),
             ('tag', bool(tag_m), None),
         ]
         failed = [(field, val) for field, ok, val in checks if not ok]
@@ -794,7 +813,7 @@ def resolve_auto_escnn_weights_tag():
             for p, t in matches:
                 tag_snrs.setdefault(t, set()).add(_num(r'_SNR=(-?\d+)_', os.path.basename(p)))
             raise AssertionError(
-                f"load_escnn_weights_tag: 'auto' found checkpoints matching this configuration, but none "
+                f"load_escnn_weights_tag: {load_mode!r} found checkpoints matching this configuration, but none "
                 f"saved at SNR={load_snr} (the SNR the load uses - see resolve_load_weights_snr). "
                 f"Tags and their SNRs: "
                 + "; ".join(f"{t}: {sorted(s for s in snrs if s is not None)}" for t, snrs in tag_snrs.items())
@@ -803,7 +822,7 @@ def resolve_auto_escnn_weights_tag():
 
     if not matches:
         raise AssertionError(
-            f"load_escnn_weights_tag: 'auto' requested but no saved ESCNN weights in {weights_dir} "
+            f"load_escnn_weights_tag: {load_mode!r} requested but no saved ESCNN weights in {weights_dir} "
             f"match channel_model={conf.channel_model!r}, channel_seed={conf.channel_seed}, "
             f"which_augment={load_primary!r}, n_users={conf.n_users}, n_ants={conf.n_ants}, "
             f"num_res={conf.num_res}, modulation={mod_text}, iqmm_gain={cur_iqmm_gain}, "
@@ -820,14 +839,14 @@ def resolve_auto_escnn_weights_tag():
     distinct_tags = sorted(tag_mtimes, key=tag_mtimes.get, reverse=True)
     resolved_tag = distinct_tags[0]
     if len(distinct_tags) > 1:
-        print(f"[ESCNN] load_escnn_weights_tag='auto' matched {len(distinct_tags)} distinct "
+        print(f"[ESCNN] load_escnn_weights_tag={load_mode!r} matched {len(distinct_tags)} distinct "
               f"checkpoints for channel_model={conf.channel_model} channel_seed={conf.channel_seed} "
               f"which_augment={load_primary} n_users={conf.n_users} n_ants={conf.n_ants} "
               f"num_res={conf.num_res} modulation={mod_text} iqmm_gain={cur_iqmm_gain} "
               f"iqmm_phase={cur_iqmm_phase} cfo={cur_effective_cfo} clip={cur_clip:g}: "
               f"{', '.join(distinct_tags)}; using most recently saved: {resolved_tag}", flush=True)
     else:
-        print(f"[ESCNN] load_escnn_weights_tag='auto' resolved to '{resolved_tag}'", flush=True)
+        print(f"[ESCNN] load_escnn_weights_tag={load_mode!r} resolved to '{resolved_tag}'", flush=True)
     conf.set_value('load_escnn_weights_tag', resolved_tag)
 
 
@@ -1706,9 +1725,17 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
 
                 escnn_frozen = bool(conf.load_escnn_weights_tag) and conf.escnn_load_freeze == "all"
                 if not escnn_frozen:
+                    # make_64QAM_16QAM_percentage == 100: every pilot is a lower-modulation pilot (QPSK
+                    # for pilot_data_ratio 3, 16QAM for 1.5) inside the num_bits_pilot-bit structure, with
+                    # the bits it doesn't carry forced to 1 in mimo_channel_dataset.py. Exclude those bits
+                    # from the loss (no gradient), as pilot_third_bit_mask does for the 50% mix, so the
+                    # network is trained only on the lower modulation. None (0%, 50%, other %) = unchanged.
+                    real_bit_idx_pct = (relevant_indices(num_bits_pilot, pilot_data_ratio)
+                                        if conf.make_64QAM_16QAM_percentage == 100 else None)
                     train_loss_vect, val_loss_vect = escnn_trainer._online_training(tx_pilot, rx_pilot, num_bits_pilot,
                                                                                     n_users, iterations, epochs, False,
-                                                                                    probs_for_aug[:pilot_chunk], stage="base" )
+                                                                                    probs_for_aug[:pilot_chunk], stage="base",
+                                                                                    real_bit_idx=real_bit_idx_pct)
                 else:
                     # Pure zero-shot transfer test: everything frozen, nothing to train
                     train_loss_vect, val_loss_vect = [], []

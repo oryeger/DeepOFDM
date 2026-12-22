@@ -69,7 +69,7 @@ run_sphere: False
 run_tdcnn: False
 run_tdfdcnn: False
 run_jointllr: False
-which_augment: 'AUGMENT_LMMSE'  # also 'ONLY_DEEPSIC' (evaluate.py + ekf.py): no ESCNN at all, DeepSIC + LMMSE reference, uncoded (no LDPC/BLER, mcs only sets the modulation). evaluate.py: trains DeepSIC, save_escnn_weights saves a DeepSIC-only checkpoint (DSONLY). ekf.py: DeepSIC tracked with ESCNN's EKF and escnn_ekf_* settings (weights_track_mode 'ekfit') or frozen ('notrack'), loaded from a DSONLY or else an aDEEPSIC checkpoint
+which_augment: 'AUGMENT_LMMSE'  # also 'ONLY_DEEPSIC' (evaluate.py + ekf.py): no ESCNN at all, DeepSIC + LMMSE reference, uncoded (no LDPC/BLER, mcs only sets the modulation). evaluate.py: trains DeepSIC, save_escnn_weights saves a DeepSIC-only checkpoint (DSONLY). ekf.py: DeepSIC tracked with ESCNN's EKF and escnn_ekf_* settings (weights_track_mode 'ekfit', or 'ekfis' = causal: scored before the update) or frozen ('notrack'), loaded from a DSONLY or else an aDEEPSIC checkpoint
 
 mhsa_no_probs: True
 

@@ -345,8 +345,19 @@ class DeepSICTrainer(Trainer):
                                     for net in nets] for nets in users] for users in self.detector]
         return self._ekf_trackers
 
+    def ekf_predict_only(self):
+        """DeepSIC counterpart of ESCNNTrainer.ekf_predict_only (ekf.py's 'ekfis'): one predict() per
+        (RE, user, iteration) tracker at the start of a group, written into the networks, so the group is
+        detected with the prior theta_{t|t-1}. The update that follows uses do_predict=False."""
+        for users in self._get_ekf_trackers():
+            for nets in users:
+                for tracker in nets:
+                    tracker.predict()
+                    tracker._write_back()
+
     def ekf_predict_update_supervised(self, rx_real: torch.Tensor, tx: torch.Tensor, num_bits: int, n_users: int,
-                                      iterations: int, payload_symbols_per_slot: int) -> dict:
+                                      iterations: int, payload_symbols_per_slot: int,
+                                      do_predict: bool = True) -> dict:
         """ekf.py's ONLY_DEEPSIC 'ekfit': track every DeepSIC weight with the same Kalman filter
         ESCNN's 'ekfit' uses - ESCNNTrainer.ekf_predict_update_supervised with ekfi_step=0 (R0):
         per network, one EkfParamTracker.predict() per call (= per group), then one
@@ -358,6 +369,9 @@ class DeepSICTrainer(Trainer):
         iterations. As in ESCNN's version, an iteration's networks are updated on the whole region
         first, then their outputs with the updated weights are the next iteration's soft inputs
         (0.5 at iteration 0, users in parallel - as in _calculate_posteriors).
+
+        do_predict=False skips the predict - for 'ekfis', where ekf_predict_only already ran it before
+        the group was scored, so no extra Q / ar1 pull is applied.
 
         rx_real: (num_symbols, 2*n_ants, num_res), the same layout _forward takes.
         tx: (num_symbols*num_bits, n_users, num_res) bits (row = symbol*num_bits + bit), llr > 0 <=> bit 1."""
@@ -387,7 +401,8 @@ class DeepSICTrainer(Trainer):
                     x = self._preprocess(x)
 
                     tracker = trackers[re][user][i]
-                    tracker.predict()
+                    if do_predict:
+                        tracker.predict()
                     for s in range(num_slots):
                         sl = slice(s * payload_symbols_per_slot, (s + 1) * payload_symbols_per_slot)
 

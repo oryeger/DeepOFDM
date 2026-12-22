@@ -1620,9 +1620,11 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
 # DeepSICTrainer.ekf_predict_update_supervised), and LMMSE is the reference. The
 # payload is uncoded (no LDPC/CRC), so only BER and MI are scored - no BLER.
 # weights_track_mode: 'ekfit' (genie: one EKF update per scored slot with that slot's true bits, then
-# the group is detected and scored with the updated weights) or 'notrack' (frozen DeepSIC).
+# the group is detected and scored with the updated weights), 'ekfis' (causal genie: as 'ekfit', but the
+# group is scored with the predicted weights first, and the update only affects later groups) or
+# 'notrack' (frozen DeepSIC).
 # ---------------------------------------------------------------------------------------------
-_ONLY_DEEPSIC_TRACK_MODES = ('ekfit', 'notrack')
+_ONLY_DEEPSIC_TRACK_MODES = ('ekfit', 'ekfis', 'notrack')
 
 
 def _score_ber_mi(llr_3d: np.ndarray, tx_bits: np.ndarray, num_symbols: int, qm: int, num_bits: int,
@@ -1658,7 +1660,7 @@ def run_group_deepsic_only(deepsic_trainer: DeepSICTrainer, rng: np.random.Gener
                            base_cfo: float = 0.0, cfo_drift: float = 0.0) -> dict:
     """ONLY_DEEPSIC counterpart of run_group: same channel/CFO stepping, same DMRS+payload slot
     structure, transmit and DMRS channel estimate, same LMMSE baseline - but uncoded payload, no
-    ESCNN, and DeepSIC tracked ('ekfit') or frozen ('notrack') instead."""
+    ESCNN, and DeepSIC tracked ('ekfit', 'ekfis') or frozen ('notrack') instead."""
     elapsed_slots = group_idx * group_size_slots
     conf.set_value('channel_drift_base_index', base_index + elapsed_slots)
     conf.set_value('cfo', base_cfo + cfo_drift * elapsed_slots * SLOT_LENGTH_SEC)
@@ -1697,12 +1699,23 @@ def run_group_deepsic_only(deepsic_trainer: DeepSICTrainer, rng: np.random.Gener
         track_stats = deepsic_trainer.ekf_predict_update_supervised(
             rx_real_t, torch.from_numpy(tx_bits.astype(np.float32)), qm, n_users, conf.iterations,
             payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB)
+    elif weights_track_mode == 'ekfis':
+        # Same order as ESCNN's 'ekfis' in run_group: predict -> detect/score -> update (below).
+        deepsic_trainer.ekf_predict_only()
 
     _, llrs_mat_deepsic_list = deepsic_trainer._forward(rx_real_t, qm, n_users, conf.iterations, torch.empty(0))
     sc_deepsic = _score_ber_mi(llrs_mat_deepsic_list[-1].cpu().numpy(), tx_bits, num_symbols, qm, qm,
                                num_res, n_users, real_bit_idx)
     sc_lmmse = _score_ber_mi(llrs_mat_lmmse[..., 0], tx_bits, num_symbols, qm, qm, num_res, n_users,
                              real_bit_idx, hard_flat=detected_word_lmmse)
+
+    if weights_track_mode == 'ekfis':
+        # Causal genie: this group was scored above with the prior weights (predict already ran before
+        # scoring); now one supervised update per slot with the true bits - it only affects later groups.
+        track_stats = deepsic_trainer.ekf_predict_update_supervised(
+            rx_real_t, torch.from_numpy(tx_bits.astype(np.float32)), qm, n_users, conf.iterations,
+            payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB, do_predict=False)
+
     return {'ber_deepsic': sc_deepsic['ber'], 'ber_deepsic_user': sc_deepsic['ber_user'],
             'mi_deepsic': sc_deepsic['mi'], 'mi_deepsic_user': sc_deepsic['mi_user'],
             'ber_lmmse': sc_lmmse['ber'], 'ber_lmmse_user': sc_lmmse['ber_user'],
@@ -1769,7 +1782,7 @@ def _main_deepsic_only():
     h = SEDChannel.calculate_channel(n_ants, n_users, num_res)
 
     deepsic_trainer, _ = load_frozen_augment_weights(best_weights_path, 'AUGMENT_DEEPSIC', qm, n_users, n_ants)
-    if weights_track_mode == 'ekfit':
+    if weights_track_mode in ('ekfit', 'ekfis'):
         deepsic_trainer.unfreeze_for_tracking()
 
     group_size_slots = max(1, int(getattr(conf, 'slots_per_group', 1)))

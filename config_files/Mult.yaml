@@ -69,7 +69,7 @@ run_sphere: False
 run_tdcnn: False
 run_tdfdcnn: False
 run_jointllr: False
-which_augment: 'AUGMENT_LMMSE'  # also 'ONLY_DEEPSIC' (evaluate.py + ekf.py): no ESCNN at all, DeepSIC + LMMSE reference, uncoded (no LDPC/BLER, mcs only sets the modulation). evaluate.py: trains DeepSIC, save_escnn_weights saves a DeepSIC-only checkpoint (DSONLY). ekf.py: DeepSIC tracked with AURA's full-weight EKF (weights_track_mode 'ekfit') or frozen ('notrack'), loaded from a DSONLY or else an aDEEPSIC checkpoint
+which_augment: 'AUGMENT_LMMSE'  # also 'ONLY_DEEPSIC' (evaluate.py + ekf.py): no ESCNN at all, DeepSIC + LMMSE reference, uncoded (no LDPC/BLER, mcs only sets the modulation). evaluate.py: trains DeepSIC, save_escnn_weights saves a DeepSIC-only checkpoint (DSONLY). ekf.py: DeepSIC tracked with ESCNN's EKF and escnn_ekf_* settings (weights_track_mode 'ekfit') or frozen ('notrack'), loaded from a DSONLY or else an aDEEPSIC checkpoint
 override_augment_with_lmmse: False
 
 mhsa_no_probs: True
@@ -116,10 +116,6 @@ escnn_ekf_sigma_q: 0.01  # Process noise std: Q = sigma_q^2 * I (how fast tracke
 escnn_ekf_r_floor: 0.4  # Measurement noise R = escnn_ekf_r_scale * diag(max(1-h^2, escnn_ekf_r_floor)) per measurement row (h = soft check / bit agreement in [-1,1]) - the CM-EKF / BONG-LIN conditional-moments covariance, so a label update is a natural-gradient step on the BCE. This floor guards against R -> 0 for confident outputs (0.4 = Gusakov et al.'s 0.1 clip on p(1-p), since 1-h^2 = 4p(1-p) for a bit)
 escnn_ekf_r_scale: 1.0  # Multiplier kappa on R (1.0 = pure CM-EKF; > 1 = more conservative updates, < 1 = more aggressive)
 escnn_ekf_jacobian_chunk_size: 16  # jacrev batches this many syndrome-check rows through the backward pass at once; lower if update() runs out of (GPU) memory, raise for speed if it doesn't
-deepsic_ekf_gamma: 0.999  # ekf.py which_augment=ONLY_DEEPSIC only (AURA full-weight EKF on DeepSIC): OU decay per sample, theta <- g*theta + (1-g)*theta_pretrained, P <- g^2 P + (1-g^2) P0 (AURA: dynamics_decay / gamma=0.999)
-deepsic_ekf_init_cov: 0.1  # ONLY_DEEPSIC only: P0 = deepsic_ekf_init_cov * I, initial covariance and OU stationary covariance (AURA: init_param_cov)
-deepsic_ekf_obs_cov: 0.01  # ONLY_DEEPSIC only: R = deepsic_ekf_obs_cov * I over the [1-p, p] pair of every bit (AURA: obs_cov_scale)
-deepsic_ekf_lin_at_predicted: False  # ONLY_DEEPSIC only: False = linearize at the pre-predict mean, as AURA does; True = at the predicted mean (standard EKF)
 debug_zero_llr_res: []
 slots_per_group: -1  # Data slots per Kalman epoch/channel realization.
 weights_track_mode: 'ekf' # 'ekf', 'sgd_syn', 'sgd_bce', 'sgd_bcei'

@@ -310,13 +310,13 @@ def _build_ekf_filename_suffix(chan_text: str, mod_text: str, n_users: int, code
         title_string += '_mx=' + str(_snr_max_ov)
     title_string += '_aug=' + AUGMENT_SHORT_MAP.get(which_augment, which_augment)
     if which_augment == 'ONLY_DEEPSIC':
-        # Only the DeepSIC AURA-EKF knobs (see _main_deepsic_only) - none of the ESCNN ones apply.
+        # Same EKF knobs/tokens as ESCNN's names below (DeepSIC is tracked with the same filter).
         title_string += '_it=' + str(conf.iterations)
-        title_string += '_g=' + str(getattr(conf, 'deepsic_ekf_gamma', 0.999))
-        title_string += '_P0=' + str(getattr(conf, 'deepsic_ekf_init_cov', 0.1))
-        title_string += '_Ro=' + str(getattr(conf, 'deepsic_ekf_obs_cov', 0.01))
-        if getattr(conf, 'deepsic_ekf_lin_at_predicted', False):
-            title_string += '_lp=1'
+        title_string += '_dyn=' + getattr(conf, 'escnn_ekf_dynamics', 'ar1')
+        title_string += '_a=' + str(getattr(conf, 'escnn_ekf_alpha', 0.99))
+        title_string += '_sp0=' + str(getattr(conf, 'escnn_ekf_sigma_p0', 0.1))
+        title_string += '_sq=' + str(getattr(conf, 'escnn_ekf_sigma_q', 0.01))
+        title_string += '_rb=' + str(getattr(conf, 'escnn_ekf_r_floor', 0.4)) + 'x' + str(getattr(conf, 'escnn_ekf_r_scale', 1.0))
         title_string += '_spg=' + str(getattr(conf, 'slots_per_group', 1))
         title_string += '_t=' + getattr(conf, 'weights_track_mode', 'ekf')
         title_string += '_ps=' + _fmt_count(int(getattr(conf, 'pilot_size', -1)))
@@ -1615,11 +1615,11 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
 
 
 # ---------------------------------------------------------------------------------------------
-# which_augment='ONLY_DEEPSIC': no ESCNN at all. DeepSIC is the tracked detector, with AURA's
-# full-weight (no latent) EKF baseline (Gerson et al., AURA-Receiver repo - see
-# DeepSICTrainer.ekf_aura_update / EkfParamTracker.aura_update), and LMMSE is the reference. The
+# which_augment='ONLY_DEEPSIC': no ESCNN at all. DeepSIC is the tracked detector, with the
+# same Kalman filter and escnn_ekf_* settings as ESCNN's 'ekfit' (see
+# DeepSICTrainer.ekf_predict_update_supervised), and LMMSE is the reference. The
 # payload is uncoded (no LDPC/CRC), so only BER and MI are scored - no BLER.
-# weights_track_mode: 'ekfit' (genie: AURA's EKF on every scored payload symbol's true bits, then
+# weights_track_mode: 'ekfit' (genie: one EKF update per scored slot with that slot's true bits, then
 # the group is detected and scored with the updated weights) or 'notrack' (frozen DeepSIC).
 # ---------------------------------------------------------------------------------------------
 _ONLY_DEEPSIC_TRACK_MODES = ('ekfit', 'notrack')
@@ -1694,12 +1694,9 @@ def run_group_deepsic_only(deepsic_trainer: DeepSICTrainer, rng: np.random.Gener
 
     track_stats = {}
     if weights_track_mode == 'ekfit':
-        track_stats = deepsic_trainer.ekf_aura_update(
+        track_stats = deepsic_trainer.ekf_predict_update_supervised(
             rx_real_t, torch.from_numpy(tx_bits.astype(np.float32)), qm, n_users, conf.iterations,
-            gamma=float(getattr(conf, 'deepsic_ekf_gamma', 0.999)),
-            init_cov=float(getattr(conf, 'deepsic_ekf_init_cov', 0.1)),
-            obs_cov=float(getattr(conf, 'deepsic_ekf_obs_cov', 0.01)),
-            lin_at_predicted=bool(getattr(conf, 'deepsic_ekf_lin_at_predicted', False)))
+            payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB)
 
     _, llrs_mat_deepsic_list = deepsic_trainer._forward(rx_real_t, qm, n_users, conf.iterations, torch.empty(0))
     sc_deepsic = _score_ber_mi(llrs_mat_deepsic_list[-1].cpu().numpy(), tx_bits, num_symbols, qm, qm,
@@ -1789,9 +1786,9 @@ def _main_deepsic_only():
     print(f"[drift] {num_groups} groups x {group_size_slots} slot(s)/group "
           f"({_DMRS_NUM_PAYLOAD_SYMB}/{NUM_SYMB_PER_SLOT} payload symbols/slot, uncoded), "
           f"track_mode={weights_track_mode}, which_augment=ONLY_DEEPSIC, iterations={conf.iterations}, "
-          f"deepsic_ekf gamma={getattr(conf, 'deepsic_ekf_gamma', 0.999)} "
-          f"init_cov={getattr(conf, 'deepsic_ekf_init_cov', 0.1)} obs_cov={getattr(conf, 'deepsic_ekf_obs_cov', 0.01)} "
-          f"lin_at_predicted={bool(getattr(conf, 'deepsic_ekf_lin_at_predicted', False))}, "
+          f"ekf dynamics={getattr(conf, 'escnn_ekf_dynamics', 'ar1')} alpha={getattr(conf, 'escnn_ekf_alpha', 0.99)} "
+          f"sigma_p0={getattr(conf, 'escnn_ekf_sigma_p0', 0.1)} sigma_q={getattr(conf, 'escnn_ekf_sigma_q', 0.01)} "
+          f"r_floor={getattr(conf, 'escnn_ekf_r_floor', 0.4)} r_scale={getattr(conf, 'escnn_ekf_r_scale', 1.0)}, "
           f"starting at channel_drift_base_index={base_index}, cfo={base_cfo}"
           f"{'' if cfo_drift == 0 else f' (drift={cfo_drift} scs/sec)'}, SNR={conf.snr}dB, mcs={conf.mcs}",
           flush=True)
@@ -1806,7 +1803,7 @@ def _main_deepsic_only():
         results.append(stats)
         tr = stats['track']
         track_txt = (f" ekf_updates={tr['num_updates']} mean_dtheta_rms={tr['mean_dtheta_rms']:.4e} "
-                     f"mean_innov_rms={tr['mean_innov_rms']:.4e}") if tr else ""
+                     f"mean_agree={tr['mean_agree']:.4f}") if tr else ""
         print(f"[drift] group {g}/{num_groups} slots={slot_lo}-{slot_lo + group_size_slots - 1} "
               f"ber_deepsic={stats['ber_deepsic']:.4e} ber_lmmse={stats['ber_lmmse']:.4e} "
               f"mi_deepsic={stats['mi_deepsic']:.4f} mi_lmmse={stats['mi_lmmse']:.4f}{track_txt} "

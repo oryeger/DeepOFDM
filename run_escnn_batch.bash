@@ -48,8 +48,7 @@ export MALLOC_MMAP_THRESHOLD_=$((1024*1024*1024))
 #jupyter lab                                    ### this command executes jupyter lab – replace with your own command
 #python -u DCD_MUSIC/main.py -s 0 -n 15 -ft near -mt SubspaceNet -to angle,range -ss 4096 -ttr 0 -m 3 -sn coherent -snap 100 -eta $my_value -w -t
 cd "$HOME/Projects/DeepOFDM"
-# default (no flag): evaluate, OR ekf automatically when the config has a non-empty load_escnn_weights_tag
-# explicit flags always win: --train: evaluate; --track: ekf; --drift: run_multiple_eval
+# default (no flag): ekf (same as --track); --train: evaluate; --drift: run_multiple_eval
 config_path="config_files/$config_file"
 if [[ ! -f "$config_path" ]]; then
   echo "ERROR: config file not found: $config_path" >&2
@@ -61,15 +60,9 @@ if [[ "$weights_tag" == "null" || "$weights_tag" == "None" || "$weights_tag" == 
   weights_tag=""
 fi
 
-mode="$1"
-if [[ -z "$mode" ]]; then
-  if [[ -n "$weights_tag" ]]; then
-    mode="--track"
-    echo "load_escnn_weights_tag='$weights_tag' -> running EKF (--track) automatically"
-  else
-    mode="--train"
-    echo "load_escnn_weights_tag is empty -> running evaluate"
-  fi
+mode="${1:---track}"
+if [[ -z "$1" ]]; then
+  echo "no flag -> running EKF (--track)"
 fi
 
 if [[ "$mode" == "--drift" ]]; then

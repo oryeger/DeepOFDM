@@ -4,8 +4,8 @@
 # captures the job ID sbatch prints and records it automatically via
 # config_files/record_job_id.bash - no copy-pasting the ID by hand.
 
-#   ./submit_and_record.bash            evaluate (default; --train does the same)
-#   ./submit_and_record.bash --track    ekf
+#   ./submit_and_record.bash            ekf (default; --track does the same)
+#   ./submit_and_record.bash --train    evaluate
 #   ./submit_and_record.bash --drift    run_multiple_eval
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -414,7 +414,7 @@ def plot_loss_and_LLRs(train_loss_vect, val_loss_vect, llrs_mat, snr_cur, detect
 # verify a loaded checkpoint matches the current run's which_augment - ESCNN/DeepSIC/DeepRx
 # weights are augment-specific, not just shape-compatible).
 AUGMENT_SHORT_MAP = {'AUGMENT_LMMSE': 'aLMMSE', 'AUGMENT_SPHERE': 'aSPHERE', 'AUGMENT_DEEPSIC': 'aDEEPSIC',
-                     'AUGMENT_DEEPRX': 'aDEEPRX', 'NO_AUGMENT': 'NOAUG'}
+                     'AUGMENT_DEEPRX': 'aDEEPRX', 'NO_AUGMENT': 'NOAUG', 'ONLY_DEEPSIC': 'DSONLY'}
 
 
 def resolve_load_weights_primary() -> str:
@@ -868,6 +868,29 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
     if conf.plot_channel:
         conf.set_value('separate_pilots', False)
 
+    # which_augment='ONLY_DEEPSIC': no ESCNN at all (not trained, run, scored, plotted or saved) -
+    # DeepSIC is trained on the pilots and scored against LMMSE, uncoded (no LDPC/CRC, no BLER),
+    # and with save_escnn_weights its weights alone are saved to Scratchpad/weights (a 'deepsic'
+    # entry, the file named with the DSONLY augment token) for ekf.py's ONLY_DEEPSIC mode. Uncoded
+    # reuses the existing mcs <= -1 path: mcs only sets the modulation, so it is turned into
+    # mod_data here and mcs is set to -1 for the rest of the run.
+    deepsic_only = conf.which_augment == 'ONLY_DEEPSIC'
+    if deepsic_only:
+        if conf.load_escnn_weights_tag:
+            raise ValueError("which_augment=ONLY_DEEPSIC trains DeepSIC from scratch here - "
+                             "load_escnn_weights_tag must be empty (loading is ekf.py's ONLY_DEEPSIC).")
+        if conf.run_tdcnn or conf.run_tdfdcnn or conf.use_film:
+            raise ValueError("which_augment=ONLY_DEEPSIC: run_tdcnn/run_tdfdcnn/use_film read ESCNN's "
+                             "outputs - set them off.")
+        if conf.mcs > -1:
+            _qm_dso, _ = get_mcs(conf.mcs)
+            conf.set_value('mod_data', int(2 ** int(_qm_dso)))
+            print(f"[ONLY_DEEPSIC] uncoded: mcs={conf.mcs} -> mod_data={conf.mod_data}, mcs set to -1 "
+                  f"(no LDPC/CRC, no BLER)", flush=True)
+            conf.set_value('mcs', -1)
+        elif not hasattr(conf, 'mod_data'):
+            raise ValueError("which_augment=ONLY_DEEPSIC with mcs=-1 needs mod_data set.")
+
     if conf.mcs > -1:
         qm, code_rate = get_mcs(conf.mcs)
         num_bits_data = int(qm)
@@ -1007,7 +1030,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
     else:
         run_sphere = False
 
-    if conf.run_deepsic or conf.which_augment == 'AUGMENT_DEEPSIC':
+    if conf.run_deepsic or conf.which_augment in ('AUGMENT_DEEPSIC', 'ONLY_DEEPSIC'):
         run_deepsic = True
     else:
         run_deepsic = False
@@ -1701,8 +1724,24 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
             tx_data_for_ber = tx_data
             weights_tag = None
 
+            if deepsic_only and conf.save_escnn_weights:
+                # DeepSIC-only checkpoint: same naming/tag scheme as ESCNN's below (the DSONLY augment
+                # token comes from AUGMENT_SHORT_MAP), with only a 'deepsic' entry - what ekf.py's
+                # load_frozen_augment_weights reads.
+                corr_level = getattr(conf, 'spatial_correlation', 'none')
+                weights_suffix = _build_escnn_filename_suffix(chan_text, mod_text, train_samples, n_users, epochs,
+                                                               iterations, None, pilot_data_ratio, corr_level)
+                weights_tag = _escnn_weights_tag(weights_suffix + '_s=' + str(conf.channel_seed))
+                _saved_weights_tag = weights_tag
+                weights_dir = os.path.abspath(os.path.join(os.getcwd(), '..', 'Scratchpad', 'weights'))
+                os.makedirs(_long_path(weights_dir), exist_ok=True)
+                weights_filename = f"{weights_suffix}_s={conf.channel_seed}_SNR={conf.snr}_{weights_tag}.pt"
+                weights_path = os.path.join(weights_dir, weights_filename)
+                torch.save({'deepsic': deepsic_trainer.state_dict_for_save()}, _long_path(weights_path))
+                print(f"[DeepSIC] saved weights (ONLY_DEEPSIC), tag={weights_tag} -> {weights_path}", flush=True)
+
             # online training main function
-            if escnn_trainer.is_online_training:
+            if escnn_trainer.is_online_training and not deepsic_only:
 
                 if conf.make_64QAM_16QAM_percentage == 50 and num_bits_pilot == 6:  # 64QAM special case
                     # Divide pilot_chunk into three equal parts
@@ -1861,7 +1900,8 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                 if run_deeprx:
                     _append_llrs(grp, "deeprx", llrs_mat_deeprx.cpu().numpy())
                 for iteration in range(iterations):
-                    _append_llrs(grp, f"escnn_iter{iteration}", llrs_mat_list[iteration].cpu().numpy())
+                    if not deepsic_only:
+                        _append_llrs(grp, f"escnn_iter{iteration}", llrs_mat_list[iteration].cpu().numpy())
                     if conf.run_tdfdcnn:
                         _append_llrs(grp, f"tdfdcnn_iter{iteration}", llrs_mat_tdfdcnn_list[iteration].cpu().numpy())
                     if run_deepsic:
@@ -1894,31 +1934,32 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
 
                 # calculate accuracy
                 target = tx_data_for_ber[:, :n_users, re]
-                for iteration in range(iterations):
-                    if pilot_data_ratio <= 1:
-                        detected_word_cur_re = detected_word_list[iteration][:, :, re, :]
-                    else:
-                        detected_word_cur_re = detected_word_list[iteration][:, relevant_indices(detected_word_list[iteration].shape[1],pilot_data_ratio), re, :]
-                    detected_word_cur_re = detected_word_cur_re.squeeze(-1)
-                    detected_word_cur_re = detected_word_cur_re.reshape(int(tx_data_for_ber.shape[0] / num_bits_data), n_users,
-                                                                        num_bits_data).swapaxes(1, 2).reshape(
-                        tx_data_for_ber.shape[0], n_users)
+                if not deepsic_only:  # ESCNN
+                    for iteration in range(iterations):
+                        if pilot_data_ratio <= 1:
+                            detected_word_cur_re = detected_word_list[iteration][:, :, re, :]
+                        else:
+                            detected_word_cur_re = detected_word_list[iteration][:, relevant_indices(detected_word_list[iteration].shape[1],pilot_data_ratio), re, :]
+                        detected_word_cur_re = detected_word_cur_re.squeeze(-1)
+                        detected_word_cur_re = detected_word_cur_re.reshape(int(tx_data_for_ber.shape[0] / num_bits_data), n_users,
+                                                                            num_bits_data).swapaxes(1, 2).reshape(
+                            tx_data_for_ber.shape[0], n_users)
 
-                    if pilot_data_ratio == 1.5:
-                        detected_word_cur_re[1::2, :] = 1 - detected_word_cur_re[1::2, :]
+                        if pilot_data_ratio == 1.5:
+                            detected_word_cur_re[1::2, :] = 1 - detected_word_cur_re[1::2, :]
 
-                    if conf.ber_on_one_user >= 0:
-                        ber = calculate_ber(detected_word_cur_re[:, conf.ber_on_one_user].unsqueeze(-1).cpu(),
-                                            target[:, conf.ber_on_one_user].unsqueeze(-1).cpu(), num_bits_data)
-                    else:
-                        ber = calculate_ber(detected_word_cur_re.cpu(), target.cpu(), num_bits_data)
+                        if conf.ber_on_one_user >= 0:
+                            ber = calculate_ber(detected_word_cur_re[:, conf.ber_on_one_user].unsqueeze(-1).cpu(),
+                                                target[:, conf.ber_on_one_user].unsqueeze(-1).cpu(), num_bits_data)
+                        else:
+                            ber = calculate_ber(detected_word_cur_re.cpu(), target.cpu(), num_bits_data)
 
-                    ber_sum[iteration] += ber
+                        ber_sum[iteration] += ber
 
-                    for u in range(n_users):
-                        ber_u = calculate_ber(detected_word_cur_re[:, u].unsqueeze(-1).cpu(),
-                                               target[:, u].unsqueeze(-1).cpu(), num_bits_data)
-                        ber_sum_user[u][iteration] += ber_u
+                        for u in range(n_users):
+                            ber_u = calculate_ber(detected_word_cur_re[:, u].unsqueeze(-1).cpu(),
+                                                   target[:, u].unsqueeze(-1).cpu(), num_bits_data)
+                            ber_sum_user[u][iteration] += ber_u
 
                 if conf.run_e2e:
                     for iteration in range(iters_e2e_disp):
@@ -2456,15 +2497,17 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
 
             else:
                 for iteration in range(iterations):
-                    bler_list[iteration] = 0
-                    total_bler_list[iteration].append(0)
+                    if not deepsic_only:
+                        bler_list[iteration] = 0
+                        total_bler_list[iteration].append(0)
                     bler_deepsic_list[iteration] = 0
                     total_bler_deepsic_list[iteration].append(0)
                     total_bler_tdfdcnn_list[iteration].append(0)
                     total_bler_mhsa_list[iteration].append(0)
                     total_bler_jointllr_list[iteration].append(0)
                     for u in range(n_users):
-                        total_bler_user_lists[u][iteration].append(0)
+                        if not deepsic_only:
+                            total_bler_user_lists[u][iteration].append(0)
                         total_bler_deepsic_user_lists[u][iteration].append(0)
                 bler_lmmse = 0
                 total_bler_lmmse.append(0)
@@ -2482,7 +2525,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                     # which is incorrect for LMMSE/Sphere when
                     # make_64QAM_16QAM_percentage=50 with pilot_data_ratio==1.5.
                     # The mcs > -1 path above avoids this by reading llr_all_res_*.
-                    for iteration in range(iterations):
+                    for iteration in range(iterations if not deepsic_only else 0):   # ESCNN
                         mi = calc_mi(tx_data_for_ber.cpu(), llrs_mat_list[iteration].cpu(), num_bits_data, n_users, num_res)
                         total_mi_list[iteration].append(mi)
                         for u in range(n_users):
@@ -2566,7 +2609,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                 return v.get('fitted', v.get('consistent', v.get('gfmi', None))) if v else None
 
             nll_list = [None] * iterations
-            for iteration in range(iterations):
+            for iteration in range(iterations if not deepsic_only else 0):   # ESCNN
                 # ber_list[iteration] = ber_sum[iteration] / (num_res - 2*conf.kernel_size)
                 ber_list[iteration] = ber_sum[iteration] / num_res
                 total_ber_list[iteration].append(ber_list[iteration])
@@ -2656,8 +2699,9 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                 return float(nll_val) if (_use_nll and nll_val is not None) else float(ber_val)
 
             print(f'SNR={snr_cur}dB, Final SNR={Final_SNR}dB')
-            print(f'current ESCNN: {block_ind, _val(nll_list[iterations - 1], ber_list[iterations - 1]), mi}')
-            if conf.mcs > -1:
+            if not deepsic_only:
+                print(f'current ESCNN: {block_ind, _val(nll_list[iterations - 1], ber_list[iterations - 1]), mi}')
+            if conf.mcs > -1 and not deepsic_only:
                 _mi_status = 'HEALTHY' if mi >= mi_healthy_threshold else 'LOW'
                 print(f'current ESCNN BLER: {block_ind, float(bler_list[iterations - 1]), mi} '
                       f'[MI {_mi_status}: target={mi_healthy_threshold:.3f} (code_rate={code_rate:.3f}+margin={mi_healthy_margin:.3f})]')
@@ -2700,8 +2744,9 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
 
         # train_loss_vect is per-UE (list of lists) for ESCNN; these dummy zero
         # curves just need to match its epoch count, not its (now nested) length.
-        _ref_epochs = (len(train_loss_vect[0]) if train_loss_vect and isinstance(train_loss_vect[0], (list, tuple))
-                       else len(train_loss_vect))
+        _ref_loss = train_loss_vect_deepsic if deepsic_only else train_loss_vect
+        _ref_epochs = (len(_ref_loss[0]) if _ref_loss and isinstance(_ref_loss[0], (list, tuple))
+                       else len(_ref_loss))
 
         fig_lmmse = plot_loss_and_LLRs([0] * _ref_epochs, [0] * _ref_epochs,
                                        torch.from_numpy(llrs_mat_lmmse),
@@ -2778,7 +2823,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                                              cfo_str,
                                              ber_e2e_list[iteration], ber_lmmse, iteration,
                                              nll_vals=calc_llr_nll(llrs_mat_e2e_list[iteration], fixed_mu=nll_fixed_mu))
-        for iteration in range(iterations):
+        for iteration in range(iterations if not deepsic_only else 0):   # ESCNN
             fig_escnn = plot_loss_and_LLRs(train_loss_vect, val_loss_vect, llrs_mat_list[iteration], snr_cur, "ESCNN",
                                              conf.kernel_size, train_samples, val_samples, mod_text, cfo_str,
                                              ber_list[iteration],
@@ -2799,7 +2844,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
             "total_ber_deeprx": total_nll_deeprx if _use_nll else total_ber_deeprx,
             "total_ber_sphere": total_nll_sphere if _use_nll else total_ber_sphere,
         }
-        for i in range(conf.iterations):
+        for i in range(conf.iterations if not deepsic_only else 0):   # ESCNN
             data[f"total_ber_{i + 1}"] = total_nll_list[i] if _use_nll else total_ber_list[i]
 
         # per-user BER (ESCNN, LMMSE, DeepRx, DeepSIC, Sphere) — pure additions
@@ -2809,7 +2854,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                 data[f"total_ber_deeprx_user{u}"] = total_ber_deeprx_user[u]
             if run_sphere:
                 data[f"total_ber_sphere_user{u}"] = total_ber_sphere_user[u]
-        for i in range(conf.iterations):
+        for i in range(conf.iterations if not deepsic_only else 0):   # ESCNN
             for u in range(n_users):
                 data[f"total_ber_user{u}_{i + 1}"] = total_ber_user_lists[u][i]
         if run_deepsic:
@@ -2854,7 +2899,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
             "total_ber_deeprx": total_bler_deeprx,
         }
 
-        for i in range(conf.iterations):
+        for i in range(conf.iterations if not deepsic_only else 0):   # ESCNN
             data_bler[f"total_ber_{i + 1}"] = total_bler_list[i]
 
         # per-user BLER (ESCNN, LMMSE, DeepRx, DeepSIC, Sphere) — pure additions
@@ -2864,7 +2909,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                 data_bler[f"total_ber_deeprx_user{u}"] = total_bler_deeprx_user[u]
             if run_sphere:
                 data_bler[f"total_ber_sphere_user{u}"] = total_bler_sphere_user[u]
-        for i in range(conf.iterations):
+        for i in range(conf.iterations if not deepsic_only else 0):   # ESCNN
             for u in range(n_users):
                 data_bler[f"total_ber_user{u}_{i + 1}"] = total_bler_user_lists[u][i]
 
@@ -2922,7 +2967,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
             if run_deepsic:
                 for i in range(conf.iterations):
                     data_mi[f"total_ber_deepsic_{i + 1}"] = total_mi_deepsic_list[i]
-            for i in range(conf.iterations):
+            for i in range(conf.iterations if not deepsic_only else 0):   # ESCNN
                 data_mi[f"total_ber_{i + 1}"] = total_mi_list[i]
             if conf.run_e2e:
                 for i in range(iters_e2e_disp):
@@ -2935,7 +2980,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                     data_mi[f"total_ber_sphere_user{u}"] = total_mi_sphere_user[u]
                 if run_deeprx:
                     data_mi[f"total_ber_deeprx_user{u}"] = total_mi_deeprx_user[u]
-            for i in range(conf.iterations):
+            for i in range(conf.iterations if not deepsic_only else 0):   # ESCNN
                 for u in range(n_users):
                     data_mi[f"total_ber_user{u}_{i + 1}"] = total_mi_user_lists[u][i]
             if run_deepsic:
@@ -2961,7 +3006,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
             if run_deepsic:
                 for i in range(conf.iterations):
                     data_ece[f"total_ber_deepsic_{i + 1}"] = total_ece_deepsic_list[i]
-            for i in range(conf.iterations):
+            for i in range(conf.iterations if not deepsic_only else 0):   # ESCNN
                 data_ece[f"total_ber_{i + 1}"] = total_ece_list[i]
             for u in range(n_users):
                 data_ece[f"total_ber_lmmse_user{u}"] = total_ece_lmmse_user[u]
@@ -2969,7 +3014,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                     data_ece[f"total_ber_sphere_user{u}"] = total_ece_sphere_user[u]
                 if run_deeprx:
                     data_ece[f"total_ber_deeprx_user{u}"] = total_ece_deeprx_user[u]
-            for i in range(conf.iterations):
+            for i in range(conf.iterations if not deepsic_only else 0):   # ESCNN
                 for u in range(n_users):
                     data_ece[f"total_ber_user{u}_{i + 1}"] = total_ece_user_lists[u][i]
             if run_deepsic:
@@ -2985,8 +3030,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
         if snr_cur in conf.save_loss_plot_snr:
             print(f'[JPG] saving plots for SNR={snr_cur} to {output_dir}', flush=True)
             try:
-                for _fig, _prefix in [
-                    (fig_escnn, "escnn_"),
+                for _fig, _prefix in ([] if deepsic_only else [(fig_escnn, "escnn_")]) + [
                     (fig_lmmse, "lmmse_"),
                 ] + ([(fig_film, "film_")] if conf.use_film else []) + (
                     [(fig_deepsic, "deepsic_")] if run_deepsic else []
@@ -3021,7 +3065,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
     markers = ['o', '*', 'x', 'D', '+', 'o']
     dashes = [':', '-.', '--', '-', '-', '-']
     if conf.calc_mi:
-        for iteration in range(iterations):
+        for iteration in range(iterations if not deepsic_only else 0):   # ESCNN
             plt.semilogy(SNR_range, total_mi_list[iteration], linestyle=dashes[iteration], marker=markers[iteration],
                          color='g', label='ESCNN' + str(iteration))
         if run_deeprx:
@@ -3053,7 +3097,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
 
     if len(SNR_range) > 1:
         bler_target = 0.01
-        for iteration in range(iterations):
+        for iteration in range(iterations if not deepsic_only else 0):   # ESCNN
             interp_func = interp1d(total_ber_list[iteration], SNR_range, kind='linear', fill_value="extrapolate")
             snr_at_target_list[iteration] = np.round(interp_func(bler_target), 1)
         if conf.run_e2e:
@@ -3127,7 +3171,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
     else:
         iterations_for_plot = [iterations - 1]
 
-    for iteration in iterations_for_plot:
+    for iteration in (iterations_for_plot if not deepsic_only else []):   # ESCNN
         plt.semilogy(SNR_range, total_ber_list[iteration], linestyle=dashes[iteration], marker=markers[iteration],
                      color='g',
                      label='ESCNN' + str(iteration + 1) + ', SNR @1%=' + str(snr_at_target_list[iteration]))
@@ -3196,7 +3240,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
     # print(escnn_trainer.detector[0][0].shared_backbone.fc.weight)
     # print(escnn_trainer.detector[1][0].instance_heads[0].fc1.weight[0])
 
-    return total_ber_list, _saved_weights_tag
+    return (total_ber_deepsic_list if deepsic_only else total_ber_list), _saved_weights_tag
 
 
 if __name__ == '__main__':

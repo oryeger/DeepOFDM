@@ -300,15 +300,28 @@ def _build_ekf_filename_suffix(chan_text: str, mod_text: str, n_users: int, code
         title_string += f"_iqg={_iqg}_iqp={_iqp}"
     title_string += f"_Clp={conf.clip_percentage_in_tx}"
     title_string += '_C=' + corr_map.get(getattr(conf, 'spatial_correlation', 'none'), 'No')
-    if conf.mcs > -1:
+    which_augment = getattr(conf, 'which_augment', 'AUGMENT_LMMSE')
+    if conf.mcs > -1 and which_augment != 'ONLY_DEEPSIC':   # ONLY_DEEPSIC: uncoded, no code rate
         title_string += f'_R={code_rate:.2f}'
     if conf.load_escnn_weights_tag:
         title_string += '_r=' + conf.load_escnn_weights_tag
     _snr_max_ov = getattr(conf, 'load_escnn_weights_snr_max_override', None)
     if _snr_max_ov is not None:
         title_string += '_mx=' + str(_snr_max_ov)
-    which_augment = getattr(conf, 'which_augment', 'AUGMENT_LMMSE')
     title_string += '_aug=' + AUGMENT_SHORT_MAP.get(which_augment, which_augment)
+    if which_augment == 'ONLY_DEEPSIC':
+        # Only the DeepSIC AURA-EKF knobs (see _main_deepsic_only) - none of the ESCNN ones apply.
+        title_string += '_it=' + str(conf.iterations)
+        title_string += '_g=' + str(getattr(conf, 'deepsic_ekf_gamma', 0.999))
+        title_string += '_P0=' + str(getattr(conf, 'deepsic_ekf_init_cov', 0.1))
+        title_string += '_Ro=' + str(getattr(conf, 'deepsic_ekf_obs_cov', 0.01))
+        if getattr(conf, 'deepsic_ekf_lin_at_predicted', False):
+            title_string += '_lp=1'
+        title_string += '_spg=' + str(getattr(conf, 'slots_per_group', 1))
+        title_string += '_t=' + getattr(conf, 'weights_track_mode', 'ekf')
+        title_string += '_ps=' + _fmt_count(int(getattr(conf, 'pilot_size', -1)))
+        title_string += '_' + conf.cur_str
+        return title_string.replace(" ", "_")
     title_string += '_frz=' + freeze_codes.get(conf.escnn_load_freeze, conf.escnn_load_freeze)
     title_string += '_tf=' + str(getattr(conf, 'tsyn_fallback_iters', 0))
     title_string += '_dyn=' + getattr(conf, 'escnn_ekf_dynamics', 'ar1')
@@ -411,6 +424,22 @@ def load_pretrained_weights(escnn_trainer: ESCNNTrainer) -> str:
     best_weights_path so callers needing AUGMENT_DEEPSIC/AUGMENT_DEEPRX (see
     load_frozen_augment_weights below) can load that same file's extra 'deepsic'/'deeprx' entry
     without re-resolving the tag."""
+    best_weights_path = _resolve_pretrained_weights_path()
+    escnn_trainer.load_weights(_long_path(best_weights_path))
+    # weights_track_mode='notrack' is just a more convenient spelling of escnn_load_freeze='all'
+    # (nothing left trainable, so ekf_predict_update/the SGD branches below both fall back to
+    # running the loaded weights statically - see their own 'nothing trainable' guards) - it
+    # overrides whatever escnn_load_freeze is set to. Every other mode uses escnn_load_freeze as
+    # configured, unchanged.
+    load_freeze = 'all' if getattr(conf, 'weights_track_mode', 'ekf') == 'notrack' else conf.escnn_load_freeze
+    escnn_trainer.set_load_freeze(load_freeze)
+    print(f"[drift] loaded pretrained weights: {best_weights_path}", flush=True)
+    return best_weights_path
+
+
+def _resolve_pretrained_weights_path() -> str:
+    """load_escnn_weights_tag -> checkpoint path, with the augment/clip checks - the lookup part of
+    load_pretrained_weights, shared with ONLY_DEEPSIC (which loads only the file's 'deepsic' entry)."""
     if not conf.load_escnn_weights_tag:
         raise ValueError("ekf.py needs conf.load_escnn_weights_tag set - the EKF "
                           "tracks drift away from a pretrained checkpoint, it doesn't train "
@@ -441,15 +470,6 @@ def load_pretrained_weights(escnn_trainer: ESCNNTrainer) -> str:
                          f"or an LMMSE/Sphere primary here.")
     check_weights_augment_match(best_weights_path, load_primary)
     warn_weights_clip_mismatch(best_weights_path, conf.clip_percentage_in_tx)
-    escnn_trainer.load_weights(_long_path(best_weights_path))
-    # weights_track_mode='notrack' is just a more convenient spelling of escnn_load_freeze='all'
-    # (nothing left trainable, so ekf_predict_update/the SGD branches below both fall back to
-    # running the loaded weights statically - see their own 'nothing trainable' guards) - it
-    # overrides whatever escnn_load_freeze is set to. Every other mode uses escnn_load_freeze as
-    # configured, unchanged.
-    load_freeze = 'all' if getattr(conf, 'weights_track_mode', 'ekf') == 'notrack' else conf.escnn_load_freeze
-    escnn_trainer.set_load_freeze(load_freeze)
-    print(f"[drift] loaded pretrained weights: {best_weights_path}", flush=True)
     return best_weights_path
 
 
@@ -708,10 +728,16 @@ def _generate_region_content(rng: np.random.Generator, num_slots: int, n_users: 
     """Generate one region's worth of known content - num_slots slots of
     _DMRS_NUM_PAYLOAD_SYMB CRC+LDPC-coded payload symbols plus _DMRS_SYMBOL_LOCAL_IDX DMRS
     symbols per slot (see module docstring) - without transmitting it yet, so the exact same
-    content can be sent twice (noisy, then noise_var=0 for save_diag) without re-drawing rng."""
+    content can be sent twice (noisy, then noise_var=0 for save_diag) without re-drawing rng.
+
+    codec=None (which_augment='ONLY_DEEPSIC', no LDPC/BLER): the payload bits are plain random,
+    uncoded bits in the same (payload bits, n_users, num_res) layout encode_pilots returns."""
     num_occasions = num_slots * len(_DMRS_SYMBOL_LOCAL_IDX)
     payload_bit_length = num_slots * _DMRS_NUM_PAYLOAD_SYMB * qm
-    tx_bits = encode_pilots(rng, payload_bit_length, num_res, n_users, codec, crc, ldpc_k, ldpc_n)
+    if codec is None:
+        tx_bits = rng.integers(0, 2, size=(payload_bit_length, n_users, num_res)).astype(int)
+    else:
+        tx_bits = encode_pilots(rng, payload_bit_length, num_res, n_users, codec, crc, ldpc_k, ldpc_n)
     payload_s = modulate_bits(tx_bits, mod_data, n_users, num_res)
     ref_values = dmrs_reference_values(rng, num_res)
     known_tx = dmrs_known_tx(layout, ref_values, n_users, mod_data=mod_data)
@@ -1588,6 +1614,223 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
     }
 
 
+# ---------------------------------------------------------------------------------------------
+# which_augment='ONLY_DEEPSIC': no ESCNN at all. DeepSIC is the tracked detector, with AURA's
+# full-weight (no latent) EKF baseline (Gerson et al., AURA-Receiver repo - see
+# DeepSICTrainer.ekf_aura_update / EkfParamTracker.aura_update), and LMMSE is the reference. The
+# payload is uncoded (no LDPC/CRC), so only BER and MI are scored - no BLER.
+# weights_track_mode: 'ekfit' (genie: AURA's EKF on every scored payload symbol's true bits, then
+# the group is detected and scored with the updated weights) or 'notrack' (frozen DeepSIC).
+# ---------------------------------------------------------------------------------------------
+_ONLY_DEEPSIC_TRACK_MODES = ('ekfit', 'notrack')
+
+
+def _score_ber_mi(llr_3d: np.ndarray, tx_bits: np.ndarray, num_symbols: int, qm: int, num_bits: int,
+                  num_res: int, n_users: int, real_bit_idx, hard_flat: np.ndarray = None) -> dict:
+    """BER and MI of one detector, the same recipe as run_group's LMMSE/ESCNN/_score_extra blocks
+    without the LDPC/CRC part. llr_3d: (num_symbols, num_bits*n_users, num_res), llr > 0 <=> bit 1.
+    hard_flat (LMMSE's detected_word): (num_symbols*num_bits, n_users, num_res); else sign of the LLR."""
+    ber_num = ber_den = 0
+    ber_user = []
+    stream = np.zeros((n_users, num_symbols * qm * num_res))
+    tx_stream = np.zeros((n_users, num_symbols * qm * num_res))
+    for user in range(n_users):
+        tx_user = tx_bits[:, user, :].reshape(num_symbols, qm, num_res)
+        llr_user = llr_3d[:, user * num_bits:(user + 1) * num_bits, :][:, real_bit_idx, :]
+        if hard_flat is not None:
+            hard_user = hard_flat[:, user, :].reshape(num_symbols, num_bits, num_res)[:, real_bit_idx, :]
+        else:
+            hard_user = (llr_user > 0).astype(int)
+        n_err = int((hard_user != tx_user).sum())
+        ber_num += n_err
+        ber_den += tx_user.size
+        ber_user.append(n_err / tx_user.size)
+        stream[user] = llr_user.reshape(-1)
+        tx_stream[user] = tx_user.reshape(-1)
+    return {'ber': ber_num / ber_den, 'ber_user': ber_user,
+            'mi': float(calc_mi_from_ldpc(tx_stream, stream)),
+            'mi_user': [calc_mi_from_ldpc(tx_stream, stream, user_idx=u) for u in range(n_users)]}
+
+
+def run_group_deepsic_only(deepsic_trainer: DeepSICTrainer, rng: np.random.Generator, qm: int, mod_data: int,
+                           n_users: int, n_ants: int, num_res: int, noise_var: float, h: np.ndarray,
+                           group_size_slots: int, layout: dict, group_idx: int, base_index: int,
+                           base_cfo: float = 0.0, cfo_drift: float = 0.0) -> dict:
+    """ONLY_DEEPSIC counterpart of run_group: same channel/CFO stepping, same DMRS+payload slot
+    structure, transmit and DMRS channel estimate, same LMMSE baseline - but uncoded payload, no
+    ESCNN, and DeepSIC tracked ('ekfit') or frozen ('notrack') instead."""
+    elapsed_slots = group_idx * group_size_slots
+    conf.set_value('channel_drift_base_index', base_index + elapsed_slots)
+    conf.set_value('cfo', base_cfo + cfo_drift * elapsed_slots * SLOT_LENGTH_SEC)
+    weights_track_mode = getattr(conf, 'weights_track_mode', 'ekfit')
+
+    data_content = _generate_region_content(rng, group_size_slots, n_users, num_res, qm, mod_data,
+                                             layout, None, None, 0, 0)
+    data_result = _transmit_and_estimate(data_content, n_ants, num_res, n_users, h, noise_var,
+                                          estimate_noise_var=True)
+    tx_bits, rx_data, H_data = data_result['tx_bits'], data_result['rx_payload'], data_result['H_est']
+    rx_data_t = torch.from_numpy(rx_data)
+    noise_var_est = data_result['noise_var_est']
+
+    # LMMSE baseline - the same noise_var handling and per-RE equalize/demap run_group uses.
+    lmmse_noise_var = noise_var if getattr(conf, 'override_noise_var', True) else noise_var_est
+    ici_nv = genie_ici_noise_var(H_data, mod_data)
+    if ici_nv > 0:
+        lmmse_noise_var = lmmse_noise_var + ici_nv
+    num_symbols = rx_data.shape[0]
+    pilot_data_ratio = 1.0
+    real_bit_idx = relevant_indices(qm, pilot_data_ratio)
+    detected_word_lmmse = np.zeros((num_symbols * qm, n_users, num_res))
+    llrs_mat_lmmse = np.zeros((num_symbols, qm * n_users, num_res, 1))
+    for re in range(num_res):
+        equalized, postEqSINR = lmmse_equalize_mmse(H_data[re], rx_data_t, lmmse_noise_var, re, mod_data)
+        LmmseDemod(equalized, postEqSINR, qm, re, llrs_mat_lmmse, detected_word_lmmse, pilot_data_ratio,
+                   llr_scale=LMMSE_MAXLOG_LLR_SCALE)
+
+    rx_real = np.empty((num_symbols, n_ants * 2, num_res), dtype=np.float32)
+    rx_real[:, 0::2, :] = rx_data.real.astype(np.float32)
+    rx_real[:, 1::2, :] = rx_data.imag.astype(np.float32)
+    rx_real_t = torch.from_numpy(rx_real)
+
+    track_stats = {}
+    if weights_track_mode == 'ekfit':
+        track_stats = deepsic_trainer.ekf_aura_update(
+            rx_real_t, torch.from_numpy(tx_bits.astype(np.float32)), qm, n_users, conf.iterations,
+            gamma=float(getattr(conf, 'deepsic_ekf_gamma', 0.999)),
+            init_cov=float(getattr(conf, 'deepsic_ekf_init_cov', 0.1)),
+            obs_cov=float(getattr(conf, 'deepsic_ekf_obs_cov', 0.01)),
+            lin_at_predicted=bool(getattr(conf, 'deepsic_ekf_lin_at_predicted', False)))
+
+    _, llrs_mat_deepsic_list = deepsic_trainer._forward(rx_real_t, qm, n_users, conf.iterations, torch.empty(0))
+    sc_deepsic = _score_ber_mi(llrs_mat_deepsic_list[-1].cpu().numpy(), tx_bits, num_symbols, qm, qm,
+                               num_res, n_users, real_bit_idx)
+    sc_lmmse = _score_ber_mi(llrs_mat_lmmse[..., 0], tx_bits, num_symbols, qm, qm, num_res, n_users,
+                             real_bit_idx, hard_flat=detected_word_lmmse)
+    return {'ber_deepsic': sc_deepsic['ber'], 'ber_deepsic_user': sc_deepsic['ber_user'],
+            'mi_deepsic': sc_deepsic['mi'], 'mi_deepsic_user': sc_deepsic['mi_user'],
+            'ber_lmmse': sc_lmmse['ber'], 'ber_lmmse_user': sc_lmmse['ber_user'],
+            'mi_lmmse': sc_lmmse['mi'], 'mi_lmmse_user': sc_lmmse['mi_user'],
+            'noise_var_est': noise_var_est, 'lmmse_noise_var': lmmse_noise_var, 'track': track_stats}
+
+
+def _main_deepsic_only():
+    """main() for which_augment='ONLY_DEEPSIC' (see the block comment above run_group_deepsic_only).
+    The DeepSIC weights come from the 'deepsic' entry of a checkpoint found through
+    load_escnn_weights_tag ('auto' or an explicit tag): first a DeepSIC-only one (evaluate.py with
+    which_augment=ONLY_DEEPSIC and save_escnn_weights, DSONLY token in the name), else an
+    AUGMENT_DEEPSIC one (evaluate.py with which_augment=AUGMENT_DEEPSIC, run_deepsic and
+    save_escnn_weights) - whose ESCNN weights are never loaded. mcs > -1 or mod_data (mcs=-1)
+    only sets the modulation - the payload is uncoded either way."""
+    weights_track_mode = getattr(conf, 'weights_track_mode', 'ekf')
+    if weights_track_mode not in _ONLY_DEEPSIC_TRACK_MODES:
+        raise NotImplementedError(f"which_augment=ONLY_DEEPSIC supports weights_track_mode in "
+                                  f"{_ONLY_DEEPSIC_TRACK_MODES}, got {weights_track_mode!r}.")
+    primary = str(getattr(conf, 'load_escnn_weights_primary', '') or '').strip()
+    if primary:
+        raise ValueError(f"which_augment=ONLY_DEEPSIC: load_escnn_weights_primary={primary!r} is not supported "
+                         f"(leave it empty).")
+    if conf.mcs <= -1 and not hasattr(conf, 'mod_data'):
+        raise ValueError("which_augment=ONLY_DEEPSIC with mcs=-1 needs mod_data set (the payload is uncoded "
+                         "either way - mcs, or mod_data, only sets the modulation).")
+    if getattr(conf, 'mod_pilot', -1) > 0:
+        raise NotImplementedError("which_augment=ONLY_DEEPSIC: mod_pilot padding isn't supported. Set mod_pilot <= 0.")
+
+    # Checkpoint lookup ('auto' tag and the explicit-tag augment check): first a DeepSIC-only
+    # checkpoint (evaluate.py's ONLY_DEEPSIC, DSONLY token), else the 'deepsic' entry of an
+    # AUGMENT_DEEPSIC one (aDEEPSIC token, saved together with its ESCNN).
+    tag_in = conf.load_escnn_weights_tag
+
+    def _lookup(aug):
+        conf.set_value('which_augment', aug)
+        try:
+            resolve_auto_escnn_weights_tag()
+            return _resolve_pretrained_weights_path()
+        except (AssertionError, FileNotFoundError, ValueError):
+            conf.set_value('load_escnn_weights_tag', tag_in)
+            raise
+        finally:
+            conf.set_value('which_augment', 'ONLY_DEEPSIC')
+
+    try:
+        best_weights_path = _lookup('ONLY_DEEPSIC')
+    except (AssertionError, FileNotFoundError, ValueError) as e:
+        print(f"[drift] no ONLY_DEEPSIC checkpoint for load_escnn_weights_tag={tag_in!r} ({e}) - "
+              f"trying an AUGMENT_DEEPSIC one", flush=True)
+        best_weights_path = _lookup('AUGMENT_DEEPSIC')
+
+    n_users, n_ants, num_res = conf.n_users, conf.n_ants, conf.num_res
+    if conf.mcs > -1:
+        qm, code_rate = get_mcs(conf.mcs)
+        qm = int(qm)
+    else:
+        qm, code_rate = int(np.log2(conf.mod_data)), None
+    mod_data = int(2 ** qm)
+    _check_output_name_lengths(n_users, mod_data, code_rate)
+    rng = np.random.default_rng(seed=conf.seed)
+    layout = dmrs_layout(n_users, num_res)
+    noise_var = 10 ** (-0.1 * conf.snr) * CONSTELLATION_FACTOR[mod_data]
+    h = SEDChannel.calculate_channel(n_ants, n_users, num_res)
+
+    deepsic_trainer, _ = load_frozen_augment_weights(best_weights_path, 'AUGMENT_DEEPSIC', qm, n_users, n_ants)
+    if weights_track_mode == 'ekfit':
+        deepsic_trainer.unfreeze_for_tracking()
+
+    group_size_slots = max(1, int(getattr(conf, 'slots_per_group', 1)))
+    base_index = int(getattr(conf, 'channel_drift_base_index', 0))
+    base_cfo = float(conf.cfo)
+    cfo_drift = float(getattr(conf, 'cfo_drift', 0.0))
+    pilot_size_bits = int(getattr(conf, 'pilot_size', -1))
+    if pilot_size_bits <= 0:
+        raise ValueError(f"pilot_size={pilot_size_bits} - ekf.py needs pilot_size set > 0 (bits).")
+    num_groups = (pilot_size_bits // qm) // (NUM_SYMB_PER_SLOT * group_size_slots)
+    if num_groups == 0:
+        raise ValueError(f"pilot_size={pilot_size_bits} bits isn't enough for one group of "
+                         f"{NUM_SYMB_PER_SLOT * group_size_slots} symbols.")
+    print(f"[drift] {num_groups} groups x {group_size_slots} slot(s)/group "
+          f"({_DMRS_NUM_PAYLOAD_SYMB}/{NUM_SYMB_PER_SLOT} payload symbols/slot, uncoded), "
+          f"track_mode={weights_track_mode}, which_augment=ONLY_DEEPSIC, iterations={conf.iterations}, "
+          f"deepsic_ekf gamma={getattr(conf, 'deepsic_ekf_gamma', 0.999)} "
+          f"init_cov={getattr(conf, 'deepsic_ekf_init_cov', 0.1)} obs_cov={getattr(conf, 'deepsic_ekf_obs_cov', 0.01)} "
+          f"lin_at_predicted={bool(getattr(conf, 'deepsic_ekf_lin_at_predicted', False))}, "
+          f"starting at channel_drift_base_index={base_index}, cfo={base_cfo}"
+          f"{'' if cfo_drift == 0 else f' (drift={cfo_drift} scs/sec)'}, SNR={conf.snr}dB, mcs={conf.mcs}",
+          flush=True)
+
+    results = []
+    for g in range(num_groups):
+        stats = run_group_deepsic_only(deepsic_trainer, rng, qm, mod_data, n_users, n_ants, num_res, noise_var, h,
+                                       group_size_slots, layout, g, base_index, base_cfo=base_cfo,
+                                       cfo_drift=cfo_drift)
+        slot_lo = base_index + g * group_size_slots
+        stats['channel_drift_base_index'] = slot_lo
+        results.append(stats)
+        tr = stats['track']
+        track_txt = (f" ekf_updates={tr['num_updates']} mean_dtheta_rms={tr['mean_dtheta_rms']:.4e} "
+                     f"mean_innov_rms={tr['mean_innov_rms']:.4e}") if tr else ""
+        print(f"[drift] group {g}/{num_groups} slots={slot_lo}-{slot_lo + group_size_slots - 1} "
+              f"ber_deepsic={stats['ber_deepsic']:.4e} ber_lmmse={stats['ber_lmmse']:.4e} "
+              f"mi_deepsic={stats['mi_deepsic']:.4f} mi_lmmse={stats['mi_lmmse']:.4f}{track_txt} "
+              f"noise_var_est={stats['noise_var_est']:.4e} lmmse_noise_var={stats['lmmse_noise_var']:.4e}",
+              flush=True)
+
+    title_string = _build_ekf_title_string(n_users, mod_data, code_rate, datetime.now().strftime("%Y%m%d_%H%M_"))
+    output_dir = os.path.abspath(os.path.join(os.getcwd(), '..', 'Scratchpad'))
+    os.makedirs(_long_path(output_dir), exist_ok=True)
+    # Same column naming as main()'s CSVs ("total_ber_" prefix in the MI file too, LMMSE first),
+    # DeepSIC under its extra-detector name. No _bler.csv (uncoded).
+    idx = [r['channel_drift_base_index'] for r in results]
+    for metric, suffix in (('ber', '.csv'), ('mi', '_mi.csv')):
+        data = {'cdi': idx, 'total_ber_lmmse': [r[f'{metric}_lmmse'] for r in results]}
+        for u in range(n_users):
+            data[f'total_ber_lmmse_user{u}'] = [r[f'{metric}_lmmse_user'][u] for r in results]
+        data['total_ber_deepsic'] = [r[f'{metric}_deepsic'] for r in results]
+        for u in range(n_users):
+            data[f'total_ber_deepsic_user{u}'] = [r[f'{metric}_deepsic_user'][u] for r in results]
+        file_path = os.path.abspath(os.path.join(output_dir, title_string) + suffix)
+        pd.DataFrame(data).to_csv(_long_path(file_path), index=False)
+        print(f"[CSV] wrote {file_path}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description='Streaming channel-drift + EKF/SGD parameter tracking')
     parser.add_argument('--config', type=str, default=None, help='Path to config YAML file')
@@ -1604,6 +1847,9 @@ def main():
     # it, so the trainer's per-group predict and the output names all see the actual number.
     if int(getattr(conf, 'slots_per_group', 1)) == -1:
         conf.set_value('slots_per_group', max(1, int(getattr(conf, 'calib_slots_per_group', 1))))
+    if getattr(conf, 'which_augment', 'AUGMENT_LMMSE') == 'ONLY_DEEPSIC':
+        _main_deepsic_only()
+        return
     resolve_auto_escnn_weights_tag()
     # weights_track_mode is this file's single training-mode knob (see module docstring) - unlike
     # evaluate.py, there's no separate training_loss key to keep in sync. conf.training_loss is

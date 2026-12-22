@@ -1,12 +1,15 @@
+import math
 from datetime import datetime
 from typing import List
 
 import torch
 from torch import nn
+from torch.func import functional_call
 from torch.utils.data import DataLoader, TensorDataset
 
 from python_code import DEVICE, conf
 from python_code.channel.modulator import BPSKModulator
+from python_code.coding.ekf_tracker import EkfParamTracker
 from python_code.detectors.deepsic.deepsic_detector import DeepSICDetector
 from python_code.detectors.trainer import Trainer
 from python_code.utils.constants import HALF, TRAIN_PERCENTAGE
@@ -315,3 +318,104 @@ class DeepSICTrainer(Trainer):
                     for p in net.parameters():
                         p.requires_grad_(False)
                     net.eval()
+
+    def unfreeze_for_tracking(self):
+        """Undo freeze()'s requires_grad=False (networks stay in eval mode) - ekf.py's ONLY_DEEPSIC
+        mode tracks every DeepSIC weight with an EkfParamTracker, which tracks exactly the
+        parameters that have requires_grad=True."""
+        for users in self.detector:
+            for nets in users:
+                for net in nets:
+                    for p in net.parameters():
+                        p.requires_grad_(True)
+
+    def _get_aura_trackers(self, gamma: float, init_cov: float):
+        """One full-weight EkfParamTracker per (RE, user, iteration) network, state in float64,
+        built once and kept across groups. AURA's OU model maps onto the tracker's 'ar1' dynamics:
+        alpha = gamma, P_0 = init_cov * I (sigma_p0 = sqrt(init_cov)), process noise
+        (1 - gamma^2) * init_cov * I - see EkfParamTracker.aura_update. The OU anchor
+        (theta_pretrained) is the loaded checkpoint (AURA anchors to the block's initial weights)."""
+        if not hasattr(self, '_aura_trackers'):
+            sigma_p0 = math.sqrt(init_cov)
+            sigma_q = math.sqrt(max(1.0 - gamma ** 2, 0.0) * init_cov)
+            self._aura_trackers = [[[EkfParamTracker(net, dynamics='ar1', alpha=gamma, sigma_p0=sigma_p0,
+                                                     sigma_q=sigma_q, jacobian_chunk_size=None,
+                                                     state_dtype=torch.float64)
+                                     for net in nets] for nets in users] for users in self.detector]
+        return self._aura_trackers
+
+    def ekf_aura_update(self, rx_real: torch.Tensor, tx: torch.Tensor, num_bits: int, n_users: int,
+                        iterations: int, gamma: float, init_cov: float, obs_cov: float,
+                        lin_at_predicted: bool = False) -> dict:
+        """ekf.py's ONLY_DEEPSIC 'ekfit': track every DeepSIC weight with AURA's full-weight
+        (no latent) EKF baseline - Gerson et al., AURA-Receiver repo: DeepSIC.online_training /
+        train_batch (src/Detector/DeepSIC_Det.py) with BONG.Update_BONG_lin_full_OU.
+
+        One sample = one received vector = one OFDM symbol at one RE (AURA is narrowband). For every
+        sample, in order, every network of that RE gets one aura_update, iteration by iteration and
+        user by user, and its output computed with the just-updated weights becomes the soft input
+        of the next iteration (AURA writes block.forward(inputs) into next_input after each update).
+        Iteration 0 sees 0.5 for every soft input, as in AURA and in _calculate_posteriors.
+
+        Measurement (AURA's prepare_single_batch + DeepSIC_Block_No_proj.forward): per bit b of the
+        block's user, the pair [1 - p, p], p = sigmoid(LLR) = P(bit = 1), against the one-hot label
+        [1 - b, b], with R = obs_cov * I (AURA: obs_cov_scale). Bit order within the block's output
+        is the same as the label order, so the vector is [1-p_0, p_0, 1-p_1, p_1, ...].
+
+        Differences from AURA that remain by design: the DeepSIC architecture (ours: one LLR per bit,
+        hidden width 64*num_bits, one soft input per bit; AURA: 2 logits per bit with a pairwise
+        softmax, fc1 width 32, 2 soft inputs per bit), the starting point and OU anchor (ours: the
+        pretrained checkpoint; AURA: random initial weights plus sync frames), and the soft-input
+        update order for n_users > 1 and iterations > 1 (ours: Jacobi, as _calculate_posteriors;
+        AURA: next_input aliases inputs after the first layer, so later users of a layer see the
+        earlier users' new outputs).
+
+        rx_real: (num_symbols, 2*n_ants, num_res), the same layout _forward takes.
+        tx: (num_symbols*num_bits, n_users, num_res) bits (row = symbol*num_bits + bit), ekf.py's
+        tx_bits layout; llr > 0 <=> bit 1."""
+        trackers = self._get_aura_trackers(gamma, init_cov)
+        rx = rx_real.to(DEVICE).float()
+        num_symbols, _, num_res = rx.shape
+        bits = torch.as_tensor(tx).reshape(num_symbols, num_bits, n_users, num_res).to(DEVICE, torch.float64)
+        R = obs_cov * torch.eye(2 * num_bits, dtype=torch.float64, device=DEVICE)
+        n_probs = n_users * num_bits
+        # Soft-input and output index sets, exactly as _calculate_posteriors builds them.
+        in_idx, out_idx = [], []
+        for user in range(n_users):
+            if num_bits <= 1:
+                in_idx.append([u for u in range(n_users) if u != user])
+                out_idx.append([user])
+            else:
+                in_idx.append(list(range(n_probs)))
+                out_idx.append(list(range(user * num_bits, (user + 1) * num_bits)))
+
+        dth, innov = [], []
+        for re in range(num_res):
+            for s in range(num_symbols):
+                probs = torch.full((n_probs,), HALF, dtype=torch.float32, device=DEVICE)
+                for i in range(iterations):
+                    next_probs = probs.clone()
+                    for user in range(n_users):
+                        net = self.detector[re][user][i]
+                        if conf.no_probs:
+                            x = rx[s, :, re].unsqueeze(0)
+                        else:
+                            x = torch.cat((rx[s, :, re], probs[in_idx[user]])).unsqueeze(0)
+                        x64 = x.double()
+                        b = bits[s, :, user, re]
+                        y = torch.stack((1.0 - b, b), dim=-1).reshape(-1)
+
+                        def measurement_fn(param_dict, _net=net, _x=x64):
+                            _, llrs = functional_call(_net, param_dict, (_x,))
+                            p1 = torch.sigmoid(llrs.reshape(-1))
+                            return torch.stack((1.0 - p1, p1), dim=-1).reshape(-1)
+
+                        st = trackers[re][user][i].aura_update(measurement_fn, y, R, lin_at_predicted)
+                        dth.append(st['dtheta_rms'])
+                        innov.append(st['innov_rms'])
+                        with torch.no_grad():
+                            out, _ = net(self._preprocess(x))
+                        next_probs[out_idx[user]] = out.reshape(-1)[:len(out_idx[user])]
+                    probs = next_probs
+        n = max(len(dth), 1)
+        return {'num_updates': len(dth), 'mean_dtheta_rms': sum(dth) / n, 'mean_innov_rms': sum(innov) / n}

@@ -30,7 +30,7 @@ _DENSE_STATE_WARN_DIM = 4000
 class EkfParamTracker:
     def __init__(self, net: nn.Module, dynamics: str = 'ar1', alpha: float = 0.99,
                  sigma_p0: float = 0.1, sigma_q: float = 0.01, r_floor: float = 0.4,
-                 r_scale: float = 1.0, jacobian_chunk_size: int = 16):
+                 r_scale: float = 1.0, jacobian_chunk_size: int = 16, state_dtype: torch.dtype = None):
         if dynamics not in ('random_walk', 'ar1'):
             raise ValueError(f"EkfParamTracker: dynamics must be 'random_walk' or 'ar1', got {dynamics!r}")
         self.dynamics = dynamics
@@ -65,6 +65,11 @@ class EkfParamTracker:
         self._bound_net = net
 
         device, dtype = self._params[0].device, self._params[0].dtype
+        # state_dtype (optional): keep theta/P in another dtype than the network's own parameters
+        # (ekf.py's ONLY_DEEPSIC runs the filter in float64, as AURA does - its DeepSIC_Block.py sets
+        # torch's default dtype to float64). _write_back casts back to the parameters' dtype.
+        if state_dtype is not None:
+            dtype = state_dtype
         theta0 = torch.cat([p.detach().flatten() for p in self._params]).to(device=device, dtype=dtype)
         self.theta_pretrained = theta0.clone()
         self.theta = theta0.clone()
@@ -141,6 +146,43 @@ class EkfParamTracker:
         Kt = torch.linalg.solve(S, HP)        # (M, d) = S^-1 H P
         K = Kt.T                              # (d, M)
         return K @ dy, K, S, Kt, p_hat, H, dy
+
+    def aura_update(self, measurement_fn: Callable[[Dict[str, torch.Tensor]], torch.Tensor],
+                    y: torch.Tensor, R: torch.Tensor, lin_at_predicted: bool = False) -> dict:
+        """One predict + measurement update, step for step as AURA's full-weight (no latent)
+        baseline does it - Gerson et al., AURA-Receiver repo, BONG_torch_version/BONG.py
+        Update_BONG_lin_full_OU with SSM_predict.py predict_full_OU (used by ekf.py's ONLY_DEEPSIC):
+            y_pred, H = h(theta), dh/dtheta at the PRE-predict mean (AURA evaluates model(obs) and
+                        its jacrev at block.z_layers before applying the prediction);
+                        lin_at_predicted=True linearizes at the predicted mean instead
+            predict:    theta' = alpha*theta + (1-alpha)*theta_pretrained,  P' = alpha^2 P + sigma_q^2 I
+                        (AURA's OU: gamma*m + (1-gamma)*m0, gamma^2 P + (1-gamma^2) P0 - identical with
+                        alpha = gamma, P0 = sigma_p0^2 I, sigma_q^2 = (1-gamma^2) sigma_p0^2)
+            S = R + H P' H^T,  C = P' H^T,  K = lstsq(S, C^T)^T
+            theta <- theta' + K (y - y_pred),  P <- P' - K S K^T   (no symmetrization, as AURA)
+        measurement_fn(param_dict) -> flat predicted measurement h(theta); y: the actual
+        measurement (same shape); R: (M, M) measurement noise covariance."""
+        def h(theta):
+            out = measurement_fn(self._split(theta))
+            return out, out
+
+        if lin_at_predicted:
+            self.predict()
+            H, y_pred = jacrev(h, has_aux=True, chunk_size=self.jacobian_chunk_size)(self.theta)
+        else:
+            H, y_pred = jacrev(h, has_aux=True, chunk_size=self.jacobian_chunk_size)(self.theta)
+            self.predict()
+        y_pred = y_pred.detach()
+        S = R + H @ self.P @ H.T
+        C = self.P @ H.T
+        K = torch.linalg.lstsq(S, C.T).solution.T
+        dy = y - y_pred
+        dtheta = K @ dy
+        self.theta = self.theta + dtheta
+        self.P = self.P - K @ S @ K.T
+        self._write_back()
+        return {'dtheta_rms': float(dtheta.norm() / math.sqrt(self.d)),
+                'innov_rms': float(dy.norm() / math.sqrt(dy.numel()))}
 
     def update(self, measurement_fn: Callable[[Dict[str, torch.Tensor]], torch.Tensor],
                reference_fn: Callable[[Dict[str, torch.Tensor]], torch.Tensor] = None) -> dict:

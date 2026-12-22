@@ -182,6 +182,7 @@ for seed in "${seeds[@]}"; do
                             AUGMENT_DEEPRX)  aug="DEEPRX" ;;
                             AUGMENT_SPHERE)  aug="SPHERE" ;;
                             AUGMENT_DEEPSIC) aug="DEEPSIC" ;;
+                            ONLY_DEEPSIC)    aug="ONLYDSIC" ;;
                             *)
                               echo "ERROR: Unknown which_augment: $which_aug" >&2
                               exit 1

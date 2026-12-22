@@ -73,9 +73,17 @@ METRICS = [("BLER", "_bler", "log", "mean"), ("MI", "_mi", "linear", "mean"),
 NAME_RE = re.compile(r"^(\d{8}_\d{4})_(.*)_s=(\d+)_SNR=(-?\d+)(_bler|_mi|_ece)?\.csv$")
 
 
-def _metrics_present(data, modes):
-    """METRICS minus ECE when no mode has an ECE point (runs from before _ece.csv existed)."""
-    return [m for m in METRICS if m[0] != "ECE" or any(data[md]["ECE"] for md in modes)]
+def _metrics_present(data, modes, has_bler=True):
+    """METRICS minus ECE when no mode has an ECE point (runs from before _ece.csv existed), and minus
+    BLER when the compared runs wrote no _bler.csv at all (has_bler=False: uncoded ONLY_DEEPSIC runs)."""
+    return [m for m in METRICS if (m[0] != "ECE" or any(data[md]["ECE"] for md in modes))
+            and (m[0] != "BLER" or has_bler)]
+
+
+# ONLY_DEEPSIC (evaluate.py/ekf.py which_augment=ONLY_DEEPSIC; filename token DSONLY in evaluate.py
+# names, aug=DSONLY in ekf.py names): there is no ESCNN - DeepSIC is the receiver the modes track,
+# LMMSE the reference, and the runs are uncoded (no _bler.csv).
+ONLY_DEEPSIC_TOKENS = {"DSONLY", "aug=DSONLY", "ONLY_DEEPSIC", "aug=ONLY_DEEPSIC"}
 
 
 # Per seed, fill SNRs that other seeds of the same curve have but this seed is missing - interior
@@ -148,6 +156,18 @@ def _record(store, name, read_fn):
     if key in store and store[key][0] >= ts:
         return
     df = pd.read_csv(read_fn())
+    # evaluate.py CSVs hold some cells as 'tensor(0.1227)'
+    num = lambda c: np.array([_to_float_cell(v) for v in df[c]], dtype=float)
+    if ONLY_DEEPSIC_TOKENS & set(config.split("_")):
+        # tracked receiver = DeepSIC: ekf.py's total_ber_deepsic, or evaluate.py's last iteration
+        trk = "total_ber_deepsic"
+        if trk not in df:
+            its = [int(m.group(1)) for c in df.columns for m in [re.fullmatch(r"total_ber_deepsic_(\d+)", c)] if m]
+            if not its:
+                return
+            trk = f"total_ber_deepsic_{max(its)}"
+        store[key] = (ts, num(trk), num("total_ber_lmmse"), "LMMSE", "DeepSIC")
+        return
     # ekf.py names the primary 'aug=aLMMSE', evaluate.py as a bare 'aDEEPSIC' token
     aug = next((t[4:] if t.startswith("aug=") else t for t in config.split("_")
                 if t.startswith("aug=") or t in AUG_REF), None)
@@ -160,9 +180,7 @@ def _record(store, name, read_fn):
             col = f"{col}_{max(its)}"
     if f"total_ber_{col}" not in df:
         col, ref_name = "lmmse", "LMMSE"
-    # evaluate.py CSVs hold some cells as 'tensor(0.1227)'
-    num = lambda c: np.array([_to_float_cell(v) for v in df[c]], dtype=float)
-    store[key] = (ts, num("total_ber_1"), num(f"total_ber_{col}"), ref_name)
+    store[key] = (ts, num("total_ber_1"), num(f"total_ber_{col}"), ref_name, "ESCNN")
 
 
 def zip_path(name):
@@ -173,7 +191,8 @@ def zip_path(name):
 
 
 def load(zipfile=None):
-    """-> {(config, kind, seed, snr): (ts, escnn_per_group, ref_per_group, ref_name)}
+    """-> {(config, kind, seed, snr): (ts, escnn_per_group, ref_per_group, ref_name, tracked_name)}
+    (tracked_name: 'ESCNN', or 'DeepSIC' for ONLY_DEEPSIC runs - whose escnn_per_group is DeepSIC's)
     From the given archive only, or (zipfile=None) from the loose Scratchpad CSVs only."""
     store = {}
     if zipfile is None:
@@ -294,7 +313,7 @@ def aggregate(store, chosen, modes, title="", seeds=None, snr_range=None, incomp
     for mode, config in chosen.items():
         for met, kind, scale, agg in METRICS:
             per_seed = collections.defaultdict(dict)
-            for (c, k, seed, snr), (ts, e, l, _) in store.items():
+            for (c, k, seed, snr), (ts, e, l, *_) in store.items():
                 if c in cfgs(config) and k == kind and (seeds is None or seed in seeds)                         and (snr_range is None or snr_range[0] <= snr <= snr_range[1]):
                     per_seed[seed][snr] = (e.mean(), l.mean())
             if INTERPOLATE_MISSING_PER_SEED:
@@ -332,13 +351,16 @@ def aggregate(store, chosen, modes, title="", seeds=None, snr_range=None, incomp
     keep, grids, why = set(all_seeds), {}, collections.defaultdict(list)
     have_n = {}   # (seed, mode) -> (grid SNRs the seed has, grid size), for incomplete pairs
     fig_grid = set()
+    # completeness is judged on the BLER CSVs - or on the BER ones when the runs wrote none (uncoded)
+    has_bler = any(k == "_bler" and c in all_cfgs for (c, k, _, _) in store)
+    cmet = "BLER" if has_bler else "BER"
     if DROP_INCOMPLETE_SEEDS and all_seeds and incomplete != "all":
         fig_cover = collections.Counter(
             snr for sd in all_seeds
-            for snr in set().union(*(curves[m]["BLER"].get(sd, {}).keys() for m in modes)))
+            for snr in set().union(*(curves[m][cmet].get(sd, {}).keys() for m in modes)))
         fig_grid = {snr for snr, n in fig_cover.items() if n > len(all_seeds) / 2}
         for mode in modes:
-            bl = curves[mode]["BLER"]
+            bl = curves[mode][cmet]
             ran = {snr for d in bl.values() for snr in d}
             grids[mode] = fig_grid if len(all_seeds) == 1 else fig_grid & ran
             for sd in all_seeds:
@@ -408,7 +430,10 @@ def aggregate(store, chosen, modes, title="", seeds=None, snr_range=None, incomp
     # reference name from the first mode's CSVs (falls back to LMMSE per file - see _record)
     ref_names = {v[3] for (c, *_), v in store.items() if c in cfgs(chosen[modes[0]])}
     ref_name = ref_names.pop() if len(ref_names) == 1 else "LMMSE"
+    trk_names = {v[4] for (c, *_), v in store.items() if c in cfgs(chosen[modes[0]])}
+    tracked_name = trk_names.pop() if len(trk_names) == 1 else "ESCNN"
     return dict(data=data, modes=modes, all_modes=all_modes, title=title, ref_name=ref_name,
+                tracked_name=tracked_name, has_bler=has_bler,
                 rate=rate, n_interp=n_interp, kept_seeds=sorted(keep), dropped_seeds=dropped,
                 dropped_why={sd: why[sd] for sd in dropped}, interp_pts=interp_pts,
                 dropped_txt=drop_txt, lead_pts=lead_pts,
@@ -447,9 +472,14 @@ def table_rows(agg):
     grid = sorted({s for m in data.values() for d in m.values() for s in d}) or agg.get("snr_grid", [])
     rows = []
     for s in grid:
-        row = {"SNR": s, f"{ref_name}_BLER": data[modes[0]]["BLER"].get(s, (np.nan,) * 3)[1]}
+        if agg.get("has_bler", True):
+            row = {"SNR": s, f"{ref_name}_BLER": data[modes[0]]["BLER"].get(s, (np.nan,) * 3)[1]}
+        else:   # uncoded (ONLY_DEEPSIC): no BLER - the reference's MI/BER instead
+            row = {"SNR": s}
+            for met, *_ in _metrics_present(data, modes, False):
+                row[f"{ref_name}_{met}"] = data[modes[0]][met].get(s, (np.nan,) * 3)[1]
         for mode in modes:
-            for met, *_ in _metrics_present(data, modes):
+            for met, *_ in _metrics_present(data, modes, agg.get("has_bler", True)):
                 row[f"{mode}_{met}"] = data[mode][met].get(s, (np.nan,) * 3)[0]
         rows.append(row)
     return rows
@@ -483,8 +513,9 @@ def make_figure(store, chosen, modes, title, out, seeds=None, table=False, snr_r
     grid = sorted({s for m in data.values() for d in m.values() for s in d})
     step = min(np.diff(grid)) if len(grid) > 1 else 0
     slot = mode_slots(all_modes)
-    mets = _metrics_present(data, modes)
+    mets = _metrics_present(data, modes, a["has_bler"])
     fig, axes = plt.subplots(1, len(mets), figsize=(6 * len(mets), 5.4))
+    axes = np.atleast_1d(axes)   # a single panel (e.g. uncoded with calc_mi off) is a bare Axes
     for ax, (met, _, scale, _) in zip(axes, mets):
         ref = data[modes[0]][met]
         lab = ref_name
@@ -518,7 +549,7 @@ def make_figure(store, chosen, modes, title, out, seeds=None, table=False, snr_r
             if rate is not None:   # MI panels: a group needs MI above R to decode
                 ax.axhline(rate, color="k", ls=":", lw=1.2, label=f"R={rate:g}")
         ax.set_xlabel("SNR (dB)")
-        ax.set_ylabel(f"{met} (ESCNN)")
+        ax.set_ylabel(f"{met} ({a.get('tracked_name', 'ESCNN')})")
         ax.grid(True, which="major", color="#e4e4e0", lw=0.8)
         ax.grid(True, which="minor", color="#f1f1ee", lw=0.5)
         ax.legend(fontsize=9, frameon=False, loc="lower left")

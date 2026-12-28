@@ -31,6 +31,7 @@ sphere_radius: 200
 save_loss_plot_snr: [-5, 0, 9, 19]
 use_film: False
 scale_input: True
+complex_scale: False  # ESCNN only, needs scale_input: True. The element-wise scale on the rx samples is one complex weight per antenna and RE (gain + rotation) instead of separate real gains on I and Q. Same number of parameters. Prior channels keep the real scale. Adds _cSc to the file names
 escnn_dropout: 0.0
 escnn_weight_decay: 0.0
 override_noise_var: False

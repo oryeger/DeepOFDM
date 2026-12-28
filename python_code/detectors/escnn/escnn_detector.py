@@ -80,8 +80,17 @@ class ESCNNDetector(nn.Module):
         hidden_size = HIDDEN_BASE_SIZE * num_bits
 
         # --------- original scaling parameter ------------
+        # complex_scale: same parameter (name, size, freezing), but on the rx-sample channels each (I, Q) pair
+        # holds one complex weight per antenna and RE (w_re in the I entry, w_im in the Q entry), so an RE can
+        # also be rotated - see _apply_complex_scale. The prior channels keep the real scale.
+        self.complex_scale = bool(conf.scale_input and getattr(conf, 'complex_scale', False))
         if conf.scale_input:
             self.scale = nn.Parameter(torch.ones(conv_num_channels * conf.num_res))
+            if self.complex_scale:
+                if no_samples:
+                    raise ValueError("ESCNNDetector: complex_scale needs the rx samples (no_samples must be False)")
+                with torch.no_grad():  # start at 1 + 0j, i.e. no change, like the real scale
+                    self.scale.view(conv_num_channels, conf.num_res)[1:2 * conf.n_ants:2] = 0.0
         else:
             self.scale = None
 
@@ -186,6 +195,17 @@ class ESCNNDetector(nn.Module):
             x = x * self.base_scale.view(1, x.shape[1], -1, 1)
             llrs = self.head_1x1(x)
         return torch.sigmoid(llrs), llrs
+
+    def _apply_complex_scale(self, rx_prob):
+        """complex_scale: (w_re + j*w_im) * (I + jQ) per rx antenna and RE. rx_prob: (B, C_in, num_res, 1), whose
+        first 2*n_ants channels are the rx samples, interleaved I, Q per antenna. The channels after them
+        (prior probabilities) get the ordinary real element-wise scale."""
+        n_rx = 2 * conf.n_ants
+        w = self.scale.view(1, rx_prob.shape[1], rx_prob.shape[2], 1)
+        i, q = rx_prob[:, 0:n_rx:2], rx_prob[:, 1:n_rx:2]
+        w_re, w_im = w[:, 0:n_rx:2], w[:, 1:n_rx:2]
+        rx_out = torch.stack((w_re * i - w_im * q, w_im * i + w_re * q), dim=2).flatten(1, 2)
+        return torch.cat((rx_out, rx_prob[:, n_rx:] * w[:, n_rx:]), dim=1)
 
     def set_stage(self, stage: str):
         assert stage in ["base", "film", "scale_only"]
@@ -331,7 +351,9 @@ class ESCNNDetector(nn.Module):
         else:
             cond_vec = None
         # ---------- original scaling logic ---------------
-        if conf.scale_input and not self._bypass_scale:
+        if self.complex_scale and not self._bypass_scale:
+            out1 = self.fc1(self._apply_complex_scale(rx_prob))
+        elif conf.scale_input and not self._bypass_scale:
             rx = rx_prob
             # (B, C, H) -> flatten C*H
             rx_flattened = rx.reshape(rx.shape[0], rx.shape[1] * rx.shape[2], 1).squeeze(-1)

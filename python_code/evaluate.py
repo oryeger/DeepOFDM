@@ -444,16 +444,23 @@ def escnn_two_layers_mode() -> bool:
 
 
 def _escnn_arch_tokens() -> str:
-    """Checkpoint-name tokens of a non-default ESCNN architecture: _frz=2l (2 layers), _noSc (scale_input=False).
+    """Checkpoint-name tokens of a non-default ESCNN architecture: _frz=2l (2 layers), _noSc (scale_input=False),
+    _cSc (complex_scale=True).
     '' for the default one, so existing names and tags are unchanged. Result names carry the same _noSc,
     but the 2 layers as frz=2l."""
     return ('_frz=2l' if escnn_two_layers_mode() else '') + escnn_no_scale_token()
 
 
 def escnn_no_scale_token() -> str:
-    """'_noSc' when ESCNN runs without its element-wise scale (scale_input=False), else ''. Used in the
-    checkpoint names and in evaluate.py's / ekf.py's result names."""
-    return '_noSc' if not conf.scale_input and conf.which_augment != 'ONLY_DEEPSIC' else ''
+    """'_noSc' when ESCNN runs without its element-wise scale (scale_input=False), '_cSc' when that scale is
+    complex on the rx samples (complex_scale=True), else ''. Used in the checkpoint names and in
+    evaluate.py's / ekf.py's result names. The complex scale has the same parameter shape as the real one, so
+    a mixed-up load would not fail by itself - the name is what tells them apart."""
+    if conf.which_augment == 'ONLY_DEEPSIC':
+        return ''
+    if not conf.scale_input:
+        return '_noSc'
+    return '_cSc' if getattr(conf, 'complex_scale', False) else ''
 
 
 def _build_escnn_filename_suffix(chan_text, mod_text, train_samples, n_users, epochs, iterations,
@@ -611,6 +618,11 @@ def check_weights_augment_match(path: str, which_augment: str):
             f"Checkpoint {name!r} is a {'2' if '_frz=2l_' in name else '3'}-layer ESCNN but this run has "
             f"escnn_load_freeze={conf.escnn_load_freeze!r} - use 'escnn_two_layers' with 2-layer (_frz=2l) "
             f"checkpoints, and only with them.")
+    if ('_cSc_' in name) != (escnn_no_scale_token() == '_cSc'):
+        raise ValueError(
+            f"Checkpoint {name!r} was trained {'with' if '_cSc_' in name else 'without'} the complex scale but this "
+            f"run has scale_input={conf.scale_input}, complex_scale={getattr(conf, 'complex_scale', False)} - the "
+            f"parameter shapes are the same, so it would load silently and run the wrong function.")
 
 
 def _find_clip_in_filename(name: str):
@@ -814,6 +826,7 @@ def resolve_auto_escnn_weights_tag():
             ('clip', file_clip is not None and file_clip == cur_clip, file_clip),
             ('two_layers', ('_frz=2l_' in name) == escnn_two_layers_mode(), '_frz=2l_' in name),
             ('no_scale', ('_noSc_' in name) == ('_noSc' in _escnn_arch_tokens()), '_noSc_' in name),
+            ('complex_scale', ('_cSc_' in name) == ('_cSc' in _escnn_arch_tokens()), '_cSc_' in name),
             # make_64QAM_16QAM_percentage (the filename's _%_ token) must match this run's, so e.g. a 0%
             # run never picks up weights from a 100% run (trained on a lower modulation only, inside a
             # mod_pilot-sized network). A file without a _%_ token is treated as 0%. load_pct is this

@@ -6,6 +6,8 @@ Usage:
     python build_analysis.py                (no arg: lists available tags)
     python build_analysis.py <tag> --interp (Part 0 comparisons: fill missing per-seed SNRs -
                                              interior interpolation + leading BLER=1; default: raw, no filling)
+    python build_analysis.py <tag> --mi-pct 5 (Part 0 MI panel: which percentile of the per-slot MI is drawn
+                                             next to the MI over all slots; default 1)
     python build_analysis.py <tag> --keep-hashes (keep runs that differ only in their w=/r= weights
                                              hashes as separate curves; default: merged into one curve)
 
@@ -20,9 +22,10 @@ What it does, given experiment tag <tag>:
   4. Copies the per-SNR histogram/loss jpgs (lmmse/escnn/...) there under
      short names (long originals exceed Windows MAX_PATH at this depth).
   5. Runs compare_track_modes.make_figure() once per unique configuration that was run with
-     several tracking modes and/or freeze scopes (t=<mode>, frz=<scope>; configs are grouped by
+     several tracking modes, freeze scopes and/or EKF noise scales (t=<mode>, frz=<scope>, rb=<floor>x<scale>; configs are grouped by
      every token except the tracking-mode family CMP_FAMILY and CMP_AXES), overlaying all of its
-     modes / freeze scopes on one BLER/MI/BER figure (+ a 4th ECE panel when _ece.csv files exist),
+     modes / freeze scopes on one BLER/MI/BER figure (2x2 with ECE - BLER, BER / ECE, MI - when
+     _ece.csv files exist, and so are the Part 1 curves),
      and writes the per-SNR table behind each such section (all its modes) as compare_*.csv -
      the input of escnn_matlab\\master_plot_trk_bler_paper.m (seed-averaged: compare_avg_<i>.csv).
   6. Writes <tag>.html: Part 0 = tracking-mode comparisons, Part 1 = curves, Part 2 = histogram
@@ -159,7 +162,9 @@ CMP_FAMILY = TRK_FAMILY | {"bpi"}
 # Other tokens the Part 0 comparisons overlay as separate curves instead of separate figures (the
 # legend label gets the token when it varies within a figure) - for EKF runs (next to the tracking
 # mode) and for evaluate runs (no t= token) alike.
-CMP_AXES = {"frz"}
+# rb (EKF measurement noise R, <r_floor>x<r_scale>) is overlaid only when it varies within a
+# configuration; otherwise it stays in the group key - see _cmp_entries.
+CMP_AXES = {"frz", "rb"}
 
 def mat_target(tag, k, diffs_k, short, aug_type):
     """Where plot_csvs() should save this config's .mat file(s).
@@ -222,7 +227,7 @@ def _trk_group(k):
         return 2
     if mode in ("ekfbp", "ekfbps", "ekfbpc", "ekfcrc", "ekfht"):
         return 4
-    return {"notrack": 0, "ekf": 1, "sgdbcei": 3, "sgdbceit": 3, "sgdsbp": 5, "sgdht": 5}.get(mode, 6)
+    return {"notrack": 0, "ekf": 1, "sgdbcei": 3, "sgdbceit": 3, "sgdis": 3, "sgdsbp": 5, "sgdht": 5}.get(mode, 6)
 
 def sort_key(diffs):
     """Natural ordering, except tw follows presentation order 0.0, 1.0, 0.5 and seeds (s=) sort
@@ -431,15 +436,27 @@ def _cmp_entries(keys, drop, min_labels=2):
     configuration over several seeds - still gets its all-seed average; its one curve is labeled by
     its CMP_AXES tokens (frz=...), or 'ESCNN' when it has none). -> {gkey: {legend
     label: [keys]}}; label = the mode, plus its other trk-family tokens (lr=, csg=, ...) when the
-    same mode appears with several of them in a group, plus the CMP_AXES tokens (frz=...) when they
+    same mode appears with several of them in a group, plus the CMP_AXES tokens (frz=..., rb=...) that
     vary in the group. Configs without a tracking mode (evaluate runs) are compared only over
     CMP_AXES - their trk-family-named tokens (lr=, tw=, ...) still split them into separate groups."""
-    groups = {}
+    def group_key(k, keep=frozenset()):
+        skip = ((CMP_FAMILY if _mode(k) is not None else set()) | CMP_AXES | drop) - keep
+        return "_".join(tok for name, tok in _split_key_tokens(k) if name not in skip)
+    rb = lambda k: dict(_split_key_tokens(k)).get("rb")
+    by_key = {}
     for k in keys:
-        skip = (CMP_FAMILY if _mode(k) is not None else set()) | CMP_AXES | drop
-        gkey = "_".join(tok for name, tok in _split_key_tokens(k) if name not in skip)
-        groups.setdefault(gkey, []).append(k)
-    axes = lambda k: tuple(tok for name, tok in _split_key_tokens(k) if name in CMP_AXES)
+        by_key.setdefault(group_key(k), []).append(k)
+    # a single rb value in the group: keep it in the group key, not in the legend
+    groups = {(gkey if len({rb(k) for k in ks}) > 1 else group_key(ks[0], {"rb"})): ks
+              for gkey, ks in by_key.items()}
+    def axes(k):
+        """CMP_AXES tokens for k's legend label. rb only when it varies within the group, and only for the
+        EKF modes (notrack/sgd don't use R) or a mode that itself was run with several rb values."""
+        toks = tuple(tok for name, tok in _split_key_tokens(k) if name in CMP_AXES - {"rb"} and name in axis_names)
+        if "rb" in axis_names and rb(k) is not None and (
+                (_mode(k) or "").startswith("ekf") or len({rb(j) for j in ks if _mode(j) == _mode(k)}) > 1):
+            toks += (rb(k),)
+        return toks
     out = {}
     for gkey, ks in groups.items():
         variants = collections.defaultdict(set)   # mode -> its distinct trk-family token tuples
@@ -448,17 +465,16 @@ def _cmp_entries(keys, drop, min_labels=2):
             extra[k] = (tuple(tok for name, tok in _split_key_tokens(k) if name in CMP_FAMILY - {"t", "trk"})
                         if _mode(k) is not None else ())
             variants[_mode(k)].add(extra[k])
-        show_axes = len({axes(k) for k in ks}) > 1
+        axis_names = {a for a in CMP_AXES if len({dict(_split_key_tokens(k)).get(a) for k in ks}) > 1}
         labeled = collections.defaultdict(list)
         for k in ks:
             parts = [_mode(k)] if _mode(k) is not None else []
             if len(variants[_mode(k)]) > 1:
                 parts += extra[k]
-            if show_axes:
-                parts += axes(k)
+            parts += axes(k)
             lab = " ".join(parts)
             if not lab and min_labels == 1:   # single-curve group: name the curve anyway
-                lab = " ".join(axes(k)) or "ESCNN"
+                lab = " ".join(tok for name, tok in _split_key_tokens(k) if name in CMP_AXES) or "ESCNN"
             if lab:
                 labeled[lab].append(k)
         if len(labeled) >= min_labels:
@@ -613,9 +629,9 @@ def _build_one(tag, name, keys, out_dir=None):
     if cmp_html:
         html.append(f"<h1>{name} &mdash; Part 0: tracking-mode comparisons (ESCNN, all modes per configuration)</h1>")
         html += cmp_html
-    # 4th panel (plot_multiple_csvs / compare_track_modes) when the runs wrote _ece.csv companions
+    # 2x2 figures with an ECE panel (plot_multiple_csvs / compare_track_modes) when the runs wrote _ece.csv
     has_ece = any(glob.glob(os.path.join(SCRATCH, f"*_{k}_SNR=*_ece.csv")) for k in keys)
-    html.append(f"<h1>{name} &mdash; Part 1: BLER / MI / {third_panel}{' / ECE' if has_ece else ''} curves</h1>")
+    html.append(f"<h1>{name} &mdash; Part 1: {f'BLER / {third_panel} / ECE / MI' if has_ece else f'BLER / MI / {third_panel}'} curves</h1>")
 
     failed, copied = [], 0
     seen_mat_targets = {}
@@ -746,9 +762,19 @@ if __name__ == "__main__":
     interp = "--interp" in args   # fill missing per-seed SNRs in the Part 0 comparisons (default: raw, no filling)
     MERGE_HASHES = "--keep-hashes" not in args   # default: merge runs differing only in w=/r=
     args = [a for a in args if a not in ("--interp", "--keep-hashes")]
+    mi_pct = None   # --mi-pct Q: percentile of the per-slot MI in the Part 0 comparisons (default: ctm.MI_PCT)
+    if "--mi-pct" in args:
+        i = args.index("--mi-pct")
+        try:
+            mi_pct = float(args[i + 1])
+        except (IndexError, ValueError):
+            sys.exit("--mi-pct needs a number, e.g. --mi-pct 5")
+        del args[i:i + 2]
     sys.path.insert(0, UTILS)
     import compare_track_modes as ctm
     ctm.set_interp(interp)
+    if mi_pct is not None:
+        ctm.set_mi_pct(mi_pct)
     tags = args if args else detect_tags()
     if not tags:
         print("No result CSVs found in", SCRATCH); sys.exit(1)

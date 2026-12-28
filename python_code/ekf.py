@@ -79,6 +79,9 @@ here - see config.yaml's weights_track_mode comment):
       Equivalent to ekfcrc/ekfht with every label exact. Draws nothing extra from rng.
   'sgdbceit' - the SGD counterpart of 'ekfit': BCE on the scored slots' own true bits, conf.epochs,
       persistent Adam, no val split (like sgdht's BCE), before the group is scored. No calib region.
+  'sgdis' - the SGD counterpart of 'ekfis' (causal genie): the same BCE on the scored slots' own true
+      bits as 'sgdbceit', but run after the group is detected and scored, so the update only affects
+      later groups (no re-detection of the slot). Draws nothing extra from rng.
   'ekfp' - the EKF counterpart of 'sgdbce' ('p' = pilots): the same labels as sgdbce - the group's
       own embedded DMRS pilots, built by _build_dmrs_bce_training_data - but instead of epochs of BCE
       it gets one EKF predict per group and one supervised update per slot (that slot's DMRS
@@ -215,6 +218,7 @@ import torch
 from python_code import DEVICE, conf
 from python_code.channel.mimo_channels.sed_channel import SEDChannel
 from python_code.channel.modulator import BPSKModulator
+from python_code.channel.sionna import TLD_channel
 from python_code.coding.crc_wrapper import CRC5GCodec
 from python_code.coding.ldpc_wrapper import LDPC5GCodec
 from python_code.coding.dmrs_pilots import (CONSTELLATION_FACTOR, build_dmrs_tx_symbols, dmrs_known_tx,
@@ -228,7 +232,8 @@ from python_code.detectors.deepsic.deepsic_trainer import DeepSICTrainer
 from python_code.detectors.escnn.escnn_trainer import ESCNNTrainer
 from python_code.detectors.lmmse.lmmse_equalizer import LMMSE_MAXLOG_LLR_SCALE, LmmseDemod
 from python_code.detectors.sphere.sphere_decoder import SphereDecoder
-from python_code.evaluate import (AUGMENT_SHORT_MAP, calc_mi_from_ldpc, check_weights_augment_match,
+from python_code.evaluate import (AUGMENT_SHORT_MAP, calc_ece_from_ldpc, calc_mi_from_ldpc,
+                                  check_weights_augment_match, escnn_no_scale_token,
                                   resolve_load_weights_primary,
                                    crc_fail_mask, resolve_auto_escnn_weights_tag, resolve_load_weights_snr,
                                  warn_weights_clip_mismatch)
@@ -243,6 +248,39 @@ from python_code.utils.probs_utils import relevant_indices
 # to this file's own interleaving.
 _DMRS_SYMBOL_LOCAL_IDX = DMRS_SYMBOL_LOCAL_IDX          # slot-local OFDM symbol indices carrying DMRS
 _DMRS_NUM_PAYLOAD_SYMB = DMRS_NUM_PAYLOAD_SYMB          # 12
+
+
+def _log_ta(group_idx: int, H_est: torch.Tensor):
+    """Print the [ta] line of a group and return its values, all in samples relative to the receiver's
+    sampling offset (1 sample = 1/SAMPLING_RATE = 65 ns), one per user:
+      strongest_tap - the channel's strongest tap (where the offset was placed until 2026-12-24)
+      genie         - delay over the allocated REs, from the true channel (TLD_channel.band_delay)
+      dmrs          - the same, from the DMRS channel estimate H_est (num_res, n_ants, n_users)
+    Logging only, nothing is compensated. None for channels that aren't TDL."""
+    if TLD_channel.last_channel_ta is None:
+        return None
+    ta = {'strongest_tap': TLD_channel.last_channel_ta['strongest_tap'],
+          'genie': TLD_channel.last_channel_ta['delay'],
+          'dmrs': TLD_channel.band_delay(H_est.detach().cpu().numpy())}
+    print(f"[ta] group={group_idx} strongest_tap=" + ",".join(f"{v:d}" for v in ta['strongest_tap'])
+          + " genie=" + ",".join(f"{v:.2f}" for v in ta['genie'])
+          + " dmrs=" + ",".join(f"{v:.2f}" for v in ta['dmrs']), flush=True)
+    return ta
+
+
+def _log_ta_summary(results: list):
+    """One [ta] line over all groups and users: how much the delay varies along the run."""
+    tas = [r['ta'] for r in results if r['ta'] is not None]
+    if not tas:
+        return
+    tap, genie, dmrs = (np.concatenate([t[k] for t in tas]) for k in ('strongest_tap', 'genie', 'dmrs'))
+    line = f"[ta] over {len(tas)} groups: strongest_tap " + " ".join(
+        f"{v}:{n}" for v, n in zip(*np.unique(tap, return_counts=True)))
+    if np.isfinite(genie).all():   # nan with a single RE
+        p5, p50, p95 = np.percentile(genie, [5, 50, 95])
+        line += (f" | genie mean={genie.mean():.2f} std={genie.std():.2f} p5={p5:.2f} p50={p50:.2f} p95={p95:.2f}"
+                 f" | dmrs-genie rms={np.sqrt(np.mean((dmrs - genie) ** 2)):.2f} (samples)")
+    print(line, flush=True)
 
 
 def _long_path(p: str) -> str:
@@ -286,7 +324,7 @@ def _build_ekf_filename_suffix(chan_text: str, mod_text: str, n_users: int, code
     epoch-per-group or loss-function concept in EKF tracking)."""
     freeze_codes = {'none': 'n', 'scale': 'sc', 'first_conv': 'fc1', 'second_conv': 'fc2', 'last_conv': 'fc3',
                     'scale_only': 'so', 'last_conv_only': 'lco', 'first_conv_only': 'fco',
-                    'first_conv_and_scale_only': 'f', 'all': 'a'}
+                    'first_conv_and_scale_only': 'f', 'escnn_two_layers': '2l', 'all': 'a'}
     corr_map = {'none': 'No', 'low': 'Lo', 'medium': 'Med', 'medium_a': 'MedA', 'high': 'Hi', 'custom': 'Cust'}
     _cfo_str = '0' if conf.cfo == 0 else f'{conf.cfo:.2f}'
     _cfod_val = getattr(conf, 'cfo_drift', 0.0)
@@ -301,7 +339,7 @@ def _build_ekf_filename_suffix(chan_text: str, mod_text: str, n_users: int, code
     title_string += f"_Clp={conf.clip_percentage_in_tx}"
     title_string += '_C=' + corr_map.get(getattr(conf, 'spatial_correlation', 'none'), 'No')
     which_augment = getattr(conf, 'which_augment', 'AUGMENT_LMMSE')
-    if conf.mcs > -1 and which_augment != 'ONLY_DEEPSIC':   # ONLY_DEEPSIC: uncoded, no code rate
+    if conf.mcs > -1:
         title_string += f'_R={code_rate:.2f}'
     if conf.load_escnn_weights_tag:
         title_string += '_r=' + conf.load_escnn_weights_tag
@@ -323,6 +361,7 @@ def _build_ekf_filename_suffix(chan_text: str, mod_text: str, n_users: int, code
         title_string += '_' + conf.cur_str
         return title_string.replace(" ", "_")
     title_string += '_frz=' + freeze_codes.get(conf.escnn_load_freeze, conf.escnn_load_freeze)
+    title_string += escnn_no_scale_token()   # _noSc when scale_input=False
     title_string += '_tf=' + str(getattr(conf, 'tsyn_fallback_iters', 0))
     title_string += '_dyn=' + getattr(conf, 'escnn_ekf_dynamics', 'ar1')
     title_string += '_a=' + str(getattr(conf, 'escnn_ekf_alpha', 0.99))
@@ -339,7 +378,7 @@ def _build_ekf_filename_suffix(chan_text: str, mod_text: str, n_users: int, code
         _bpi = getattr(conf, 'bp_iters', None)
         title_string += '_bpi=' + str(10 if _bpi is None else int(_bpi))
     title_string += '_lr=' + f"{getattr(conf, 'learning_rate', 5.0e-3):.0e}".replace('e-0', 'e-').replace('e+0', 'e+')
-    if track_mode in ('sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdht'):
+    if track_mode in ('sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdis', 'sgdht'):
         title_string += '_ep=' + str(getattr(conf, 'epochs', 100))
         _bs = int(getattr(conf, 'batch_size', -1))
         if _bs > 0:  # absent = full batch (-1), so older names stay valid
@@ -387,7 +426,7 @@ def _build_ekf_title_string(n_users: int, mod_data: int, code_rate, timestamp: s
 
 
 # Suffixes main() appends to the title string; the longest one bounds the filename length.
-_OUTPUT_SUFFIXES = (".csv", "_bler.csv", "_mi.csv", "_diag.h5")
+_OUTPUT_SUFFIXES = (".csv", "_bler.csv", "_mi.csv", "_ece.csv", "_diag.h5")
 _MAX_FILENAME_BYTES = 255   # Linux NAME_MAX (ext4 etc.) - a longer name fails to open for writing
 
 
@@ -401,6 +440,58 @@ def _check_output_name_lengths(n_users: int, mod_data: int, code_rate):
     if n > _MAX_FILENAME_BYTES:
         raise ValueError(f"Output file name would be {n} chars (> {_MAX_FILENAME_BYTES}): {longest}\n"
                          f"Shorten _build_ekf_filename_suffix (or cur_str) before running.")
+
+
+def _ece_group_txt(llr_streams: dict) -> str:
+    """' ece_escnn=... ece_lmmse=...' of one group, for its '[drift] group' log line only ('' when calc_ece
+    is off). Biased upwards by the few bits per group - the CSV/plots use the pooled value instead, see
+    _write_mi_ece_csvs."""
+    if not getattr(conf, 'calc_ece', False):
+        return ""
+    return "".join(f" ece_{name}={calc_ece_from_ldpc(llr_streams['tx'], stream):.4e}"
+                   for name, stream in llr_streams.items() if name != 'tx')
+
+
+def _write_mi_ece_csvs(results: list, detectors: list, n_users: int, base_path: str):
+    """Write <base_path>_mi.csv and, with calc_ece, <base_path>_ece.csv (ECE as a fraction).
+    MI: one row per group, like the BER/BLER CSVs, so the analysis scripts can take any percentile over the
+    groups next to the mean (compare_track_modes' MI panel) - a group's BLER follows its own MI, not the
+    run's mean. Use mi_estimator='gmi': the histogram estimate is biased upwards by the few bits per group,
+    and averaging groups does not remove that.
+    ECE: one row for the whole run, over the LLR/tx streams of all groups pooled (as evaluate.py does over
+    its data slots) - per group it has the same small-sample bias with no unbiased alternative.
+    The value over all groups pooled is logged for both ('[MI]/[ECE] over N groups'). _mi.csv also has it,
+    repeated on every row, in one mi_all_<x> column per total_ber_<x> column - the MI the analysis scripts
+    draw as the run's MI (not the mean of the rows, where the GMI's clip at 0 lifts the bad groups).
+    detectors: [(name in llr_streams, aggregate column, per-user column with a {u} field)]."""
+    pooled = {name: np.concatenate([r['llr_streams'][name] for r in results], axis=1)
+              for name in ['tx'] + [d[0] for d in detectors]}
+    mi_estimator = getattr(conf, 'mi_estimator', 'histogram')
+    if mi_estimator != 'gmi':
+        print(f"[MI] WARNING: mi_estimator={mi_estimator!r} on {results[0]['llr_streams']['tx'].size} bits per "
+              f"group - the per-group MI in _mi.csv is biased upwards, use 'gmi'", flush=True)
+    metrics = [('mi', calc_mi_from_ldpc, '.4f', [r['llr_streams'] for r in results],
+                [r['channel_drift_base_index'] for r in results])]
+    if getattr(conf, 'calc_ece', False):
+        metrics.append(('ece', calc_ece_from_ldpc, '.4e', [pooled], [results[0]['channel_drift_base_index']]))
+    for metric, score_fn, fmt, rows, idx in metrics:   # rows: one stream dict per CSV row
+        data = {'cdi': idx}
+        for name, col, col_user in detectors:
+            data[col] = [float(score_fn(s['tx'], s[name])) for s in rows]
+            for u in range(n_users):
+                data[col_user.format(u=u)] = [float(score_fn(s['tx'], s[name], user_idx=u)) for s in rows]
+        if metric == 'mi':
+            for name, col, col_user in detectors:
+                data[col.replace('total_ber_', 'mi_all_', 1)] = float(score_fn(pooled['tx'], pooled[name]))
+                for u in range(n_users):
+                    data[col_user.format(u=u).replace('total_ber_', 'mi_all_', 1)] = float(
+                        score_fn(pooled['tx'], pooled[name], user_idx=u))
+        print(f"[{metric.upper()}] over {len(results)} groups: "
+              + " ".join(f"{metric}_{name}={float(score_fn(pooled['tx'], pooled[name])):{fmt}}"
+                         for name, _, _ in detectors), flush=True)
+        file_path = f"{base_path}_{metric}.csv"
+        pd.DataFrame(data).to_csv(_long_path(file_path), index=False)
+        print(f"[CSV] wrote {file_path}", flush=True)
 
 
 def modulate_bits(tx_bits: np.ndarray, mod_order: int, n_users: int, num_res: int) -> np.ndarray:
@@ -730,7 +821,7 @@ def _generate_region_content(rng: np.random.Generator, num_slots: int, n_users: 
     symbols per slot (see module docstring) - without transmitting it yet, so the exact same
     content can be sent twice (noisy, then noise_var=0 for save_diag) without re-drawing rng.
 
-    codec=None (which_augment='ONLY_DEEPSIC', no LDPC/BLER): the payload bits are plain random,
+    codec=None (which_augment='ONLY_DEEPSIC' with mcs=-1, no LDPC/BLER): the payload bits are plain random,
     uncoded bits in the same (payload bits, n_users, num_res) layout encode_pilots returns."""
     num_occasions = num_slots * len(_DMRS_SYMBOL_LOCAL_IDX)
     payload_bit_length = num_slots * _DMRS_NUM_PAYLOAD_SYMB * qm
@@ -1097,6 +1188,7 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
     data_result = _transmit_and_estimate(data_content, n_ants, num_res, n_users, h, noise_var,
                                           estimate_noise_var=True)
     tx_bits, rx_data, H_data = data_result['tx_bits'], data_result['rx_payload'], data_result['H_est']
+    ta = _log_ta(group_idx, H_data)
     rx_data_t = torch.from_numpy(rx_data)
     noise_var_est = data_result['noise_var_est']
     print(f"[dmrs-ce] group={group_idx} cfo={conf.cfo:.3f} noise_var_est={noise_var_est:.4e} dd_window_ns="
@@ -1263,11 +1355,11 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
                                           tx_ref=torch.from_numpy(tx_bits.astype(np.float32)),
                                           use_bp=(weights_track_mode in _EKFBP_GATES), crc_check_fn=_crc_check_fn,
                                           bp_gate=_EKFBP_GATES.get(weights_track_mode, 'none'))
-    elif weights_track_mode in ('ekfcrc', 'ekfht', 'sgdht', 'ekfis'):
+    elif weights_track_mode in ('ekfcrc', 'ekfht', 'sgdht', 'ekfis', 'sgdis'):
         # Decision-directed (+ BP fallback for ekfht/sgdht): updated after this group is scored and
         # decoded - see below. EKF modes: the predict runs HERE, before scoring, so detection uses the
         # prior theta_{t|t-1} (predict -> detect -> update); the updates below then skip their own predict.
-        # 'ekfis' (genie, causal): same order, the update after scoring uses the true bits.
+        # 'ekfis'/'sgdis' (genie, causal): same order, the update after scoring uses the true bits.
         if weights_track_mode in ('ekfcrc', 'ekfht', 'ekfis'):
             escnn_trainer.ekf_predict_only()
     else:
@@ -1467,6 +1559,17 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
                                                      payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB,
                                                      ekfi_step=0, log_suffix=" src=TRUE", do_predict=False)
 
+    if weights_track_mode == 'sgdis':
+        # SGD counterpart of ekfis: sgdbceit's BCE on the true bits, but after this group was scored above
+        # with the weights left by the previous groups - it only affects later groups.
+        if not any(p.requires_grad for nets in escnn_trainer.detector for net in nets for p in net.parameters()):
+            escnn_trainer._tsyn_warn_once('sgd_all_frozen', "escnn_load_freeze leaves nothing trainable - "
+                                           "skipping the weight update (running loaded weights statically).", tag='sgd')
+        else:
+            escnn_trainer._online_training(torch.from_numpy(tx_bits.astype(np.float32)), rx_real_t, num_bits_pilot,
+                                            n_users, conf.iterations, conf.epochs, False, probs_for_aug,
+                                            payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB)
+
     if weights_track_mode in ('ekfcrc', 'ekfht', 'sgdht', 'ekfhtp'):
         # Causal: this group was scored above with the prior weights; the update only affects later groups.
         if weights_track_mode == 'sgdht':
@@ -1528,9 +1631,9 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
                         _ekfcrc_update(*_rd_args, hybrid=False, do_predict=False, tag='ekfht-rd-label')
 
     # MI: genie-aided (ground-truth tx bits available since every slot is a known pilot),
-    # from the same LDPC-decoder-input LLR/tx streams BLER used.
-    mi_escnn_user = [calc_mi_from_ldpc(tx_stream, escnn_stream, user_idx=u) for u in range(n_users)]
-    mi_lmmse_user = [calc_mi_from_ldpc(tx_stream, lmmse_stream, user_idx=u) for u in range(n_users)]
+    # from the same LDPC-decoder-input LLR/tx streams BLER used. The streams are kept for
+    # _write_mi_ece_csvs (per-user MI, and MI/ECE over the whole run).
+    llr_streams = {'tx': tx_stream, 'escnn': escnn_stream, 'lmmse': lmmse_stream}
 
     def _score_extra(name: str, llr_3d: np.ndarray, hard_flat: np.ndarray = None) -> dict:
         """BER/BLER/MI for one of the optional extra detectors (Sphere/DeepSIC/DeepRx), same
@@ -1563,12 +1666,12 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
             win = slice(slot * ldpc_n, (slot + 1) * ldpc_n)
             decoded = codec.decode(stream[:, win])
             fail += crc_fail_mask(decoded, crc.decode(decoded)).astype(int)
+        llr_streams[name] = stream
         return {
             f'ber_{name}': ber_num / ber_den, f'ber_{name}_user': ber_user,
             f'bler_{name}': float(fail.sum() / (group_size_slots * n_users)),
             f'bler_{name}_user': (fail / group_size_slots).tolist(),
             f'mi_{name}': float(calc_mi_from_ldpc(tx_stream, stream)),
-            f'mi_{name}_user': [calc_mi_from_ldpc(tx_stream, stream, user_idx=u) for u in range(n_users)],
         }
 
     extra_results = {}
@@ -1588,7 +1691,7 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
         'bler_escnn_user': bler_escnn_user, 'bler_lmmse_user': bler_lmmse_user,
         'mi_escnn': float(calc_mi_from_ldpc(tx_stream, escnn_stream)),
         'mi_lmmse': float(calc_mi_from_ldpc(tx_stream, lmmse_stream)),
-        'mi_escnn_user': mi_escnn_user, 'mi_lmmse_user': mi_lmmse_user,
+        'llr_streams': llr_streams,
         'num_symbols': num_symbols,
         'h_abs_per_re': h_abs_per_re, 'h_abs_true_per_re': h_abs_true_per_re,
         'h_angle_per_re': h_angle_per_re, 'h_angle_true_per_re': h_angle_true_per_re,
@@ -1609,7 +1712,7 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
         # between the genie theoretical noise_var and noise_var_est below - see this function's
         # override_noise_var handling above) plus the raw pilot-residual estimate itself, so a
         # run with override_noise_var=True can still see what the estimate WOULD have been.
-        'noise_var_est': noise_var_est,
+        'ta': ta, 'noise_var_est': noise_var_est,
         'lmmse_noise_var': lmmse_noise_var,
     }
 
@@ -1618,20 +1721,25 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
 # which_augment='ONLY_DEEPSIC': no ESCNN at all. DeepSIC is the tracked detector, with the
 # same Kalman filter and escnn_ekf_* settings as ESCNN's 'ekfit' (see
 # DeepSICTrainer.ekf_predict_update_supervised), and LMMSE is the reference. The
-# payload is uncoded (no LDPC/CRC), so only BER and MI are scored - no BLER.
+# payload is CRC+LDPC coded, one codeword per slot and user, exactly as in main()/run_group (BER, BLER
+# and MI). Only with mcs=-1 (modulation from mod_data) is it uncoded - then BER and MI, no BLER.
 # weights_track_mode: 'ekfit' (genie: one EKF update per scored slot with that slot's true bits, then
 # the group is detected and scored with the updated weights), 'ekfis' (causal genie: as 'ekfit', but the
-# group is scored with the predicted weights first, and the update only affects later groups) or
+# group is scored with the predicted weights first, and the update only affects later groups),
+# 'aura' (causal like 'ekfis', but with AURA's full-weight EKF and its default settings instead of ours -
+# Gerson et al., AURA-Receiver repo, see DeepSICTrainer.ekf_aura_update; escnn_ekf_* are not used) or
 # 'notrack' (frozen DeepSIC).
 # ---------------------------------------------------------------------------------------------
-_ONLY_DEEPSIC_TRACK_MODES = ('ekfit', 'ekfis', 'notrack')
+_ONLY_DEEPSIC_TRACK_MODES = ('ekfit', 'ekfis', 'aura', 'notrack')
 
 
 def _score_ber_mi(llr_3d: np.ndarray, tx_bits: np.ndarray, num_symbols: int, qm: int, num_bits: int,
-                  num_res: int, n_users: int, real_bit_idx, hard_flat: np.ndarray = None) -> dict:
-    """BER and MI of one detector, the same recipe as run_group's LMMSE/ESCNN/_score_extra blocks
-    without the LDPC/CRC part. llr_3d: (num_symbols, num_bits*n_users, num_res), llr > 0 <=> bit 1.
-    hard_flat (LMMSE's detected_word): (num_symbols*num_bits, n_users, num_res); else sign of the LLR."""
+                  num_res: int, n_users: int, real_bit_idx, hard_flat: np.ndarray = None,
+                  codec: LDPC5GCodec = None, crc: CRC5GCodec = None, ldpc_n: int = 0) -> dict:
+    """BER, MI and (codec given) BLER of one detector, the same recipe as run_group's
+    LMMSE/ESCNN/_score_extra blocks. llr_3d: (num_symbols, num_bits*n_users, num_res), llr > 0 <=> bit 1.
+    hard_flat (LMMSE's detected_word): (num_symbols*num_bits, n_users, num_res); else sign of the LLR.
+    codec=None (uncoded, mcs=-1): no 'bler'/'bler_user' in the result."""
     ber_num = ber_den = 0
     ber_user = []
     stream = np.zeros((n_users, num_symbols * qm * num_res))
@@ -1649,28 +1757,39 @@ def _score_ber_mi(llr_3d: np.ndarray, tx_bits: np.ndarray, num_symbols: int, qm:
         ber_user.append(n_err / tx_user.size)
         stream[user] = llr_user.reshape(-1)
         tx_stream[user] = tx_user.reshape(-1)
-    return {'ber': ber_num / ber_den, 'ber_user': ber_user,
-            'mi': float(calc_mi_from_ldpc(tx_stream, stream)),
-            'mi_user': [calc_mi_from_ldpc(tx_stream, stream, user_idx=u) for u in range(n_users)]}
+    result = {'ber': ber_num / ber_den, 'ber_user': ber_user, 'tx_stream': tx_stream, 'stream': stream,
+              'mi': float(calc_mi_from_ldpc(tx_stream, stream))}
+    if codec is not None:
+        num_slots = stream.shape[1] // ldpc_n
+        fail = np.zeros(n_users, dtype=int)
+        for slot in range(num_slots):
+            decoded = codec.decode(stream[:, slot * ldpc_n:(slot + 1) * ldpc_n])
+            fail += crc_fail_mask(decoded, crc.decode(decoded)).astype(int)
+        result['bler'] = float(fail.sum() / (num_slots * n_users))
+        result['bler_user'] = (fail / num_slots).tolist()
+    return result
 
 
 def run_group_deepsic_only(deepsic_trainer: DeepSICTrainer, rng: np.random.Generator, qm: int, mod_data: int,
                            n_users: int, n_ants: int, num_res: int, noise_var: float, h: np.ndarray,
                            group_size_slots: int, layout: dict, group_idx: int, base_index: int,
-                           base_cfo: float = 0.0, cfo_drift: float = 0.0) -> dict:
+                           base_cfo: float = 0.0, cfo_drift: float = 0.0, codec: LDPC5GCodec = None,
+                           crc: CRC5GCodec = None, ldpc_k: int = 0, ldpc_n: int = 0) -> dict:
     """ONLY_DEEPSIC counterpart of run_group: same channel/CFO stepping, same DMRS+payload slot
-    structure, transmit and DMRS channel estimate, same LMMSE baseline - but uncoded payload, no
-    ESCNN, and DeepSIC tracked ('ekfit', 'ekfis') or frozen ('notrack') instead."""
+    structure (CRC+LDPC-coded payload, uncoded when codec=None), transmit and DMRS channel estimate,
+    same LMMSE baseline - but no ESCNN, and DeepSIC tracked ('ekfit', 'ekfis', 'aura') or frozen
+    ('notrack') instead."""
     elapsed_slots = group_idx * group_size_slots
     conf.set_value('channel_drift_base_index', base_index + elapsed_slots)
     conf.set_value('cfo', base_cfo + cfo_drift * elapsed_slots * SLOT_LENGTH_SEC)
     weights_track_mode = getattr(conf, 'weights_track_mode', 'ekfit')
 
     data_content = _generate_region_content(rng, group_size_slots, n_users, num_res, qm, mod_data,
-                                             layout, None, None, 0, 0)
+                                             layout, codec, crc, ldpc_k, ldpc_n)
     data_result = _transmit_and_estimate(data_content, n_ants, num_res, n_users, h, noise_var,
                                           estimate_noise_var=True)
     tx_bits, rx_data, H_data = data_result['tx_bits'], data_result['rx_payload'], data_result['H_est']
+    ta = _log_ta(group_idx, H_data)
     rx_data_t = torch.from_numpy(rx_data)
     noise_var_est = data_result['noise_var_est']
 
@@ -1705,9 +1824,9 @@ def run_group_deepsic_only(deepsic_trainer: DeepSICTrainer, rng: np.random.Gener
 
     _, llrs_mat_deepsic_list = deepsic_trainer._forward(rx_real_t, qm, n_users, conf.iterations, torch.empty(0))
     sc_deepsic = _score_ber_mi(llrs_mat_deepsic_list[-1].cpu().numpy(), tx_bits, num_symbols, qm, qm,
-                               num_res, n_users, real_bit_idx)
+                               num_res, n_users, real_bit_idx, codec=codec, crc=crc, ldpc_n=ldpc_n)
     sc_lmmse = _score_ber_mi(llrs_mat_lmmse[..., 0], tx_bits, num_symbols, qm, qm, num_res, n_users,
-                             real_bit_idx, hard_flat=detected_word_lmmse)
+                             real_bit_idx, hard_flat=detected_word_lmmse, codec=codec, crc=crc, ldpc_n=ldpc_n)
 
     if weights_track_mode == 'ekfis':
         # Causal genie: this group was scored above with the prior weights (predict already ran before
@@ -1715,12 +1834,21 @@ def run_group_deepsic_only(deepsic_trainer: DeepSICTrainer, rng: np.random.Gener
         track_stats = deepsic_trainer.ekf_predict_update_supervised(
             rx_real_t, torch.from_numpy(tx_bits.astype(np.float32)), qm, n_users, conf.iterations,
             payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB, do_predict=False)
+    elif weights_track_mode == 'aura':
+        # Same causal order: scored above with the weights left by the previous groups, then AURA's EKF
+        # (its own predict + update per symbol) runs on this group's true bits.
+        track_stats = deepsic_trainer.ekf_aura_update(
+            rx_real_t, torch.from_numpy(tx_bits.astype(np.float32)), qm, n_users, conf.iterations)
 
-    return {'ber_deepsic': sc_deepsic['ber'], 'ber_deepsic_user': sc_deepsic['ber_user'],
-            'mi_deepsic': sc_deepsic['mi'], 'mi_deepsic_user': sc_deepsic['mi_user'],
+    bler = {} if codec is None else {
+        'bler_deepsic': sc_deepsic['bler'], 'bler_deepsic_user': sc_deepsic['bler_user'],
+        'bler_lmmse': sc_lmmse['bler'], 'bler_lmmse_user': sc_lmmse['bler_user']}
+    return {**bler, 'ber_deepsic': sc_deepsic['ber'], 'ber_deepsic_user': sc_deepsic['ber_user'],
+            'mi_deepsic': sc_deepsic['mi'], 'mi_lmmse': sc_lmmse['mi'],
             'ber_lmmse': sc_lmmse['ber'], 'ber_lmmse_user': sc_lmmse['ber_user'],
-            'mi_lmmse': sc_lmmse['mi'], 'mi_lmmse_user': sc_lmmse['mi_user'],
-            'noise_var_est': noise_var_est, 'lmmse_noise_var': lmmse_noise_var, 'track': track_stats}
+            'llr_streams': {'tx': sc_deepsic['tx_stream'], 'deepsic': sc_deepsic['stream'],
+                            'lmmse': sc_lmmse['stream']},
+            'ta': ta, 'noise_var_est': noise_var_est, 'lmmse_noise_var': lmmse_noise_var, 'track': track_stats}
 
 
 def _main_deepsic_only():
@@ -1729,8 +1857,8 @@ def _main_deepsic_only():
     load_escnn_weights_tag ('auto' or an explicit tag): first a DeepSIC-only one (evaluate.py with
     which_augment=ONLY_DEEPSIC and save_escnn_weights, DSONLY token in the name), else an
     AUGMENT_DEEPSIC one (evaluate.py with which_augment=AUGMENT_DEEPSIC, run_deepsic and
-    save_escnn_weights) - whose ESCNN weights are never loaded. mcs > -1 or mod_data (mcs=-1)
-    only sets the modulation - the payload is uncoded either way."""
+    save_escnn_weights) - whose ESCNN weights are never loaded. mcs > -1: LDPC-coded payload at that
+    mcs's modulation and code rate, as in main(). mcs=-1: uncoded, modulation from mod_data."""
     weights_track_mode = getattr(conf, 'weights_track_mode', 'ekf')
     if weights_track_mode not in _ONLY_DEEPSIC_TRACK_MODES:
         raise NotImplementedError(f"which_augment=ONLY_DEEPSIC supports weights_track_mode in "
@@ -1740,8 +1868,7 @@ def _main_deepsic_only():
         raise ValueError(f"which_augment=ONLY_DEEPSIC: load_escnn_weights_primary={primary!r} is not supported "
                          f"(leave it empty).")
     if conf.mcs <= -1 and not hasattr(conf, 'mod_data'):
-        raise ValueError("which_augment=ONLY_DEEPSIC with mcs=-1 needs mod_data set (the payload is uncoded "
-                         "either way - mcs, or mod_data, only sets the modulation).")
+        raise ValueError("which_augment=ONLY_DEEPSIC with mcs=-1 (uncoded) needs mod_data set.")
     if getattr(conf, 'mod_pilot', -1) > 0:
         raise NotImplementedError("which_augment=ONLY_DEEPSIC: mod_pilot padding isn't supported. Set mod_pilot <= 0.")
 
@@ -1776,13 +1903,24 @@ def _main_deepsic_only():
         qm, code_rate = int(np.log2(conf.mod_data)), None
     mod_data = int(2 ** qm)
     _check_output_name_lengths(n_users, mod_data, code_rate)
+    codec = crc = None
+    ldpc_k = ldpc_n = 0
+    if code_rate is not None:   # same codeword sizing as main(): one codeword per slot and user
+        ldpc_n = int(num_res * _DMRS_NUM_PAYLOAD_SYMB * qm)
+        ldpc_k = int(ldpc_n * code_rate)
+        crc_length = 24 if ldpc_k > 3824 else 16
+        codec = LDPC5GCodec(k=ldpc_k + crc_length, n=ldpc_n)
+        crc = CRC5GCodec(crc_length)
+        # The CRC is on top of ldpc_k, so with few REs the rate the decoder sees is well above code_rate.
+        print(f"[ldpc] n={ldpc_n} k={ldpc_k}+{crc_length} CRC: code_rate={code_rate:.3f}, "
+              f"rate with CRC={(ldpc_k + crc_length) / ldpc_n:.3f}", flush=True)
     rng = np.random.default_rng(seed=conf.seed)
     layout = dmrs_layout(n_users, num_res)
     noise_var = 10 ** (-0.1 * conf.snr) * CONSTELLATION_FACTOR[mod_data]
     h = SEDChannel.calculate_channel(n_ants, n_users, num_res)
 
     deepsic_trainer, _ = load_frozen_augment_weights(best_weights_path, 'AUGMENT_DEEPSIC', qm, n_users, n_ants)
-    if weights_track_mode in ('ekfit', 'ekfis'):
+    if weights_track_mode in ('ekfit', 'ekfis', 'aura'):
         deepsic_trainer.unfreeze_for_tracking()
 
     group_size_slots = max(1, int(getattr(conf, 'slots_per_group', 1)))
@@ -1797,7 +1935,8 @@ def _main_deepsic_only():
         raise ValueError(f"pilot_size={pilot_size_bits} bits isn't enough for one group of "
                          f"{NUM_SYMB_PER_SLOT * group_size_slots} symbols.")
     print(f"[drift] {num_groups} groups x {group_size_slots} slot(s)/group "
-          f"({_DMRS_NUM_PAYLOAD_SYMB}/{NUM_SYMB_PER_SLOT} payload symbols/slot, uncoded), "
+          f"({_DMRS_NUM_PAYLOAD_SYMB}/{NUM_SYMB_PER_SLOT} payload symbols/slot, "
+          f"{'uncoded' if codec is None else 'LDPC'}), "
           f"track_mode={weights_track_mode}, which_augment=ONLY_DEEPSIC, iterations={conf.iterations}, "
           f"ekf dynamics={getattr(conf, 'escnn_ekf_dynamics', 'ar1')} alpha={getattr(conf, 'escnn_ekf_alpha', 0.99)} "
           f"sigma_p0={getattr(conf, 'escnn_ekf_sigma_p0', 0.1)} sigma_q={getattr(conf, 'escnn_ekf_sigma_q', 0.01)} "
@@ -1810,35 +1949,42 @@ def _main_deepsic_only():
     for g in range(num_groups):
         stats = run_group_deepsic_only(deepsic_trainer, rng, qm, mod_data, n_users, n_ants, num_res, noise_var, h,
                                        group_size_slots, layout, g, base_index, base_cfo=base_cfo,
-                                       cfo_drift=cfo_drift)
+                                       cfo_drift=cfo_drift, codec=codec, crc=crc, ldpc_k=ldpc_k, ldpc_n=ldpc_n)
         slot_lo = base_index + g * group_size_slots
         stats['channel_drift_base_index'] = slot_lo
         results.append(stats)
         tr = stats['track']
         track_txt = (f" ekf_updates={tr['num_updates']} mean_dtheta_rms={tr['mean_dtheta_rms']:.4e} "
-                     f"mean_agree={tr['mean_agree']:.4f}") if tr else ""
+                     + (f"mean_agree={tr['mean_agree']:.4f}" if 'mean_agree' in tr
+                        else f"mean_innov_rms={tr['mean_innov_rms']:.4e}")) if tr else ""
+        bler_txt = "" if codec is None else (f"bler_deepsic={stats['bler_deepsic']:.4e} "
+                                             f"bler_lmmse={stats['bler_lmmse']:.4e} ")
         print(f"[drift] group {g}/{num_groups} slots={slot_lo}-{slot_lo + group_size_slots - 1} "
-              f"ber_deepsic={stats['ber_deepsic']:.4e} ber_lmmse={stats['ber_lmmse']:.4e} "
+              f"ber_deepsic={stats['ber_deepsic']:.4e} ber_lmmse={stats['ber_lmmse']:.4e} {bler_txt}"
               f"mi_deepsic={stats['mi_deepsic']:.4f} mi_lmmse={stats['mi_lmmse']:.4f}{track_txt} "
-              f"noise_var_est={stats['noise_var_est']:.4e} lmmse_noise_var={stats['lmmse_noise_var']:.4e}",
+              f"noise_var_est={stats['noise_var_est']:.4e} lmmse_noise_var={stats['lmmse_noise_var']:.4e}"
+              f"{_ece_group_txt(stats['llr_streams'])}",
               flush=True)
 
     title_string = _build_ekf_title_string(n_users, mod_data, code_rate, datetime.now().strftime("%Y%m%d_%H%M_"))
     output_dir = os.path.abspath(os.path.join(os.getcwd(), '..', 'Scratchpad'))
     os.makedirs(_long_path(output_dir), exist_ok=True)
     # Same column naming as main()'s CSVs ("total_ber_" prefix in the MI file too, LMMSE first),
-    # DeepSIC under its extra-detector name. No _bler.csv (uncoded).
+    # DeepSIC under its extra-detector name. No _bler.csv when uncoded (mcs=-1).
     idx = [r['channel_drift_base_index'] for r in results]
-    for metric, suffix in (('ber', '.csv'), ('mi', '_mi.csv')):
-        data = {'cdi': idx, 'total_ber_lmmse': [r[f'{metric}_lmmse'] for r in results]}
-        for u in range(n_users):
-            data[f'total_ber_lmmse_user{u}'] = [r[f'{metric}_lmmse_user'][u] for r in results]
-        data['total_ber_deepsic'] = [r[f'{metric}_deepsic'] for r in results]
-        for u in range(n_users):
-            data[f'total_ber_deepsic_user{u}'] = [r[f'{metric}_deepsic_user'][u] for r in results]
+    for metric, suffix in (('ber', '.csv'),) + ((('bler', '_bler.csv'),) if codec is not None else ()):
+        data = {'cdi': idx}
+        for name in ('lmmse', 'deepsic'):
+            data[f'total_ber_{name}'] = [r[f'{metric}_{name}'] for r in results]
+            for u in range(n_users):
+                data[f'total_ber_{name}_user{u}'] = [r[f'{metric}_{name}_user'][u] for r in results]
         file_path = os.path.abspath(os.path.join(output_dir, title_string) + suffix)
         pd.DataFrame(data).to_csv(_long_path(file_path), index=False)
         print(f"[CSV] wrote {file_path}", flush=True)
+    _log_ta_summary(results)
+    _write_mi_ece_csvs(results, [(name, f'total_ber_{name}', f'total_ber_{name}_user{{u}}')
+                                 for name in ('lmmse', 'deepsic')], n_users,
+                       os.path.abspath(os.path.join(output_dir, title_string)))
 
 
 def main():
@@ -1868,7 +2014,7 @@ def main():
     # file again ('ekf' mode doesn't use it at all - ekf_predict_update never reads
     # conf.training_loss - so any value is fine there).
     weights_track_mode = getattr(conf, 'weights_track_mode', 'ekf')
-    _MODE_CHOICES = ('ekf', 'ekfbp', 'ekfbps', 'ekfbpc', 'ekfcrc', 'ekfht', 'ekfhtp', 'ekfbpp', 'ekfi', 'ekfit', 'ekfis', 'ekfp', 'sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdht', 'notrack') + tuple(
+    _MODE_CHOICES = ('ekf', 'ekfbp', 'ekfbps', 'ekfbpc', 'ekfcrc', 'ekfht', 'ekfhtp', 'ekfbpp', 'ekfi', 'ekfit', 'ekfis', 'ekfp', 'sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdis', 'sgdht', 'notrack') + tuple(
         m for m in _EKFI_STEP_CODES if m != 'ekfi')  # DEBUG-LADDER: R1..R6, R4s, R4m
     if weights_track_mode not in _MODE_CHOICES:
         raise ValueError(f"weights_track_mode={weights_track_mode!r} not in {_MODE_CHOICES}.")
@@ -1920,7 +2066,7 @@ def main():
     best_weights_path = load_pretrained_weights(escnn_trainer)
     # One Adam per network for this whole run (= one SNR) instead of a fresh one per group -
     # see ESCNNTrainer._deep_learning_setup. Only the sgd_* modes ever reach _train_model here.
-    escnn_trainer.persist_optimizer = getattr(conf, 'weights_track_mode', 'ekf') in ('sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdht')
+    escnn_trainer.persist_optimizer = getattr(conf, 'weights_track_mode', 'ekf') in ('sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdis', 'sgdht')
     # 'sgdsbp': L_synd uses ekfbp's BP-based measurement - see ESCNNTrainer._syndrome_component_bp.
     escnn_trainer.synd_use_bp = getattr(conf, 'weights_track_mode', 'ekf') == 'sgdsbp'
     deepsic_trainer, deeprx_trainer = load_frozen_augment_weights(
@@ -1977,6 +2123,8 @@ def main():
                       "before scoring - genie)")
     elif weights_track_mode == 'sgdbceit':
         calib_note = ", training directly on scored slots (BCE on their own true bits before scoring - genie)"
+    elif weights_track_mode == 'sgdis':
+        calib_note = ", training directly on scored slots (BCE on their own true bits after scoring - causal genie)"
     elif weights_track_mode == 'ekfis':
         # No commas (see above).
         calib_note = (", training directly on scored slots (ekfi measurement on their own true bits "
@@ -2065,7 +2213,8 @@ def main():
               f"sinr_db(mean/min/max over REs+users)={sinr_db_re.mean():.1f}/"
               f"{sinr_db_re.min():.1f}/{sinr_db_re.max():.1f} "
               f"noise_var_est={stats['noise_var_est']:.4e} "
-              f"lmmse_noise_var={stats['lmmse_noise_var']:.4e}", flush=True)
+              f"lmmse_noise_var={stats['lmmse_noise_var']:.4e}"
+              f"{_ece_group_txt(stats['llr_streams'])}", flush=True)
 
     title_string = _build_ekf_title_string(n_users, mod_data, code_rate, datetime.now().strftime("%Y%m%d_%H%M_"))
     output_dir = os.path.abspath(os.path.join(os.getcwd(), '..', 'Scratchpad'))
@@ -2075,7 +2224,8 @@ def main():
     # accordingly. That index is otherwise fully recoverable as (row number - 1) under the
     # default base_index=0/slots_per_group=1, so it isn't kept as a second, redundant column.
     idx = [r['channel_drift_base_index'] for r in results]
-    # Column names/order deliberately match evaluate.py's data/data_bler/data_mi dicts
+    # The MI CSV has the same per-group rows, the ECE CSV a single one - see _write_mi_ece_csvs.
+    # Column names deliberately match evaluate.py's data/data_bler/data_mi dicts
     # exactly, including its quirks: every file (BER, BLER, *and* MI) uses the "total_ber_"
     # prefix (evaluate.py's own BLER/MI CSVs do too, never "total_bler_"/"total_mi_"), and
     # ESCNN's columns carry a "_1" (an iteration number in evaluate.py, from
@@ -2090,28 +2240,21 @@ def main():
     data_bler = {'cdi': idx,
                  'total_ber_lmmse': [r['bler_lmmse'] for r in results],
                  'total_ber_1': [r['bler_escnn'] for r in results]}
-    data_mi = {'cdi': idx,
-               'total_ber_lmmse': [r['mi_lmmse'] for r in results],
-               'total_ber_1': [r['mi_escnn'] for r in results]}
     for u in range(n_users):
         data[f'total_ber_lmmse_user{u}'] = [r['ber_lmmse_user'][u] for r in results]
         data_bler[f'total_ber_lmmse_user{u}'] = [r['bler_lmmse_user'][u] for r in results]
-        data_mi[f'total_ber_lmmse_user{u}'] = [r['mi_lmmse_user'][u] for r in results]
     for u in range(n_users):
         data[f'total_ber_user{u}_1'] = [r['ber_escnn_user'][u] for r in results]
         data_bler[f'total_ber_user{u}_1'] = [r['bler_escnn_user'][u] for r in results]
-        data_mi[f'total_ber_user{u}_1'] = [r['mi_escnn_user'][u] for r in results]
     # Extra detector columns (Sphere/DeepSIC/DeepRx - see extra_names above): only present when
     # actually run this session, same "total_ber_<name>[_userN]" naming as lmmse's own columns
     # above, so AUGMENT_LMMSE/NO_AUGMENT runs keep producing exactly today's column set.
     for name in extra_names:
         data[f'total_ber_{name}'] = [r[f'ber_{name}'] for r in results]
         data_bler[f'total_ber_{name}'] = [r[f'bler_{name}'] for r in results]
-        data_mi[f'total_ber_{name}'] = [r[f'mi_{name}'] for r in results]
         for u in range(n_users):
             data[f'total_ber_{name}_user{u}'] = [r[f'ber_{name}_user'][u] for r in results]
             data_bler[f'total_ber_{name}_user{u}'] = [r[f'bler_{name}_user'][u] for r in results]
-            data_mi[f'total_ber_{name}_user{u}'] = [r[f'mi_{name}_user'][u] for r in results]
 
     file_path = os.path.abspath(os.path.join(output_dir, title_string) + ".csv")
     pd.DataFrame(data).to_csv(_long_path(file_path), index=False)
@@ -2119,9 +2262,11 @@ def main():
     file_path_bler = os.path.abspath(os.path.join(output_dir, title_string) + "_bler.csv")
     pd.DataFrame(data_bler).to_csv(_long_path(file_path_bler), index=False)
     print(f"[CSV] wrote {file_path_bler}", flush=True)
-    file_path_mi = os.path.abspath(os.path.join(output_dir, title_string) + "_mi.csv")
-    pd.DataFrame(data_mi).to_csv(_long_path(file_path_mi), index=False)
-    print(f"[CSV] wrote {file_path_mi}", flush=True)
+    _log_ta_summary(results)
+    _write_mi_ece_csvs(results, [('lmmse', 'total_ber_lmmse', 'total_ber_lmmse_user{u}'),
+                                 ('escnn', 'total_ber_1', 'total_ber_user{u}_1')]
+                       + [(name, f'total_ber_{name}', f'total_ber_{name}_user{{u}}') for name in extra_names],
+                       n_users, os.path.abspath(os.path.join(output_dir, title_string)))
 
     # Per-RE diagnostics (|H|, post-eq SINR): one (num_res, n_ants, n_users)/(num_res, n_users)
     # array per group. Kept out of the CSVs (those are scalar-per-group by design, shared with

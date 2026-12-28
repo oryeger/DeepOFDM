@@ -553,7 +553,8 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
 
     mi_files_exist = any(f.endswith("_mi.csv") for f in all_files)
     # _ece.csv companions (same column layout as _mi.csv, total_ber_* columns hold the ECE):
-    # when present, ECE gets a 4th panel on the main figure (the per-UE figures keep their layout).
+    # when present, ECE gets a panel on the main figure, which with all four metrics becomes a 2x2 grid:
+    # BLER, BER / ECE, MI (the per-UE figures keep their layout).
     ece_files_exist = any(f.endswith("_ece.csv") for f in all_files)
 
     if mi_files_exist:
@@ -561,10 +562,15 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
     else:
         ue_subplot_index = {"BER": 1, "BLER": 0}
     subplot_index = dict(ue_subplot_index)
-    if ece_files_exist:
-        subplot_index["ECE"] = len(subplot_index)
-    n_panels = len(subplot_index)
-    fig, axes = plt.subplots(1, n_panels, figsize=({2: 15.6, 3: 21, 4: 28}[n_panels], 6.5))
+    if ece_files_exist and mi_files_exist:
+        subplot_index = {"BLER": 0, "BER": 1, "ECE": 2, "MI": 3}
+        fig, axes = plt.subplots(2, 2, figsize=(16, 12.5))
+        axes = axes.ravel()
+    else:
+        if ece_files_exist:
+            subplot_index["ECE"] = len(subplot_index)
+        n_panels = len(subplot_index)
+        fig, axes = plt.subplots(1, n_panels, figsize=({2: 15.6, 3: 21}[n_panels], 6.5))
 
     # Second figure, same layout, dedicated to per-user (UE) lines only -- kept
     # separate from the pooled/overall figure above so neither gets cluttered.
@@ -683,6 +689,11 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
                 observed_snrs.add(snr)
                 safe_file = "\\\\?\\" + os.path.abspath(file) if platform.system() == "Windows" else file
                 df = pd.read_csv(safe_file)
+                if plot_type == "MI":
+                    # ekf.py's per-group _mi.csv: use the MI over all groups together (mi_all_<x>, the same on
+                    # every row) in place of the per-group total_ber_<x> - same as compare_track_modes' MI curve
+                    for c in [c for c in df.columns if c.startswith("mi_all_")]:
+                        df[c.replace("mi_all_", "total_ber_", 1)] = df[c]
                 # Every value below is a _col_mean(df[...]): single-row CSVs (the normal
                 # case) are unaffected, but multi-row CSVs (e.g. ekf.py's per-group
                 # sweeps) are averaged over all rows for this SNR.
@@ -1368,7 +1379,7 @@ def plot_csvs(filter_pattern=None, plot_all_iters=False, mat_out_dir=None, mat_n
     global_title_text = "Averaged across seeds actually used: " + ", ".join(map(str, used_seeds_sorted)) + "\n" + cleaned_name
 
     fig.suptitle(global_title_text, fontsize=12)
-    fig.tight_layout(rect=[0, 0, 1, 0.92])
+    fig.tight_layout(rect=[0, 0, 1, 0.92 if fig.get_figheight() < 10 else 0.96])
 
     save_path = os.path.join(CSV_DIR, "plot_output.png")
     fig.savefig(save_path, dpi=180)

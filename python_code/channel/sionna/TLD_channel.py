@@ -1,8 +1,9 @@
 import os
 from python_code import conf
 
-from python_code.utils.constants import NUM_SAMPLES_PER_SLOT, SAMPLING_RATE, CP, FIRST_CP
+from python_code.utils.constants import NUM_SAMPLES_PER_SLOT, SAMPLING_RATE, CP, FIRST_CP, FFT_size
 import matplotlib.pyplot as plt
+import numpy as np
 
 # Passed to Sionna's time_lag_discrete_time_channel() instead of its own default (3us, sized
 # for a generic 100ns-nominal-delay-spread model per Sionna's own docstring - oversized for
@@ -15,6 +16,22 @@ import matplotlib.pyplot as plt
 MAXIMUM_DELAY_SPREAD = 1e-6
 
 _cp_debug_printed = False
+_ta_printed = False
+# Receiver sampling offset, in samples after the zero-delay tap (index -l_min = 6), i.e. tap 8. Checked for
+# TDL-C 300 ns with ekfis/ekfit over 8 seeds: at 24 REs taps 7-9 give the same BLER within the noise and 6 / 10
+# are slightly worse, at 4 REs it makes no difference.
+TA_AFTER_ZERO_DELAY = 2
+# Set by conv_cir each time it generates a channel, logged by ekf.py's [ta] lines (None: no TDL channel yet)
+last_channel_ta = None
+
+
+def band_delay(H: np.ndarray) -> np.ndarray:
+    """Delay (in samples, relative to the receiver sampling offset) that the channel shows over the
+    allocated REs, one value per user: the phase slope from RE to RE, power-weighted and averaged
+    over the rx antennas. H: (num_res, n_ants, n_users) complex. nan for a single RE."""
+    if H.shape[0] < 2:
+        return np.full(H.shape[2], np.nan)
+    return -np.angle((H[1:] * H[:-1].conj()).sum(axis=(0, 1))) * FFT_size / (2 * np.pi)
 
 
 if os.getenv("CUDA_VISIBLE_DEVICES") is None:
@@ -56,7 +73,6 @@ if gpus:
         print(e)
 tf.get_logger().setLevel('ERROR')
 
-import numpy as np
 try:
     from sionna.channel.tr38901 import TDL
     from sionna.channel import cir_to_time_channel, time_lag_discrete_time_channel
@@ -229,10 +245,25 @@ class TDLChannel:
         else:
             h_time = external_channel
 
-        h_cur = abs(h_time[0, 0, 0, 0, 0, 0, :])
         channel_time = ApplyTimeChannel(num_time_samples, l_tot=l_tot, add_awgn=True)
         y_tf = tf.convert_to_tensor(y_in)
-        TA = np.argmax(h_cur)
+        # Receiver sampling offset: a constant tap (see TA_AFTER_ZERO_DELAY), the same in every slot, seed and
+        # run. Until 2026-12-24 it was the strongest tap of each slot, so when the strongest tap changed the
+        # offset jumped by whole samples and every RE got a sudden phase rotation (2*pi*n*k/FFT_size) -
+        # invisible to a receiver that re-estimates the channel per slot (LMMSE), but not to one that tracks
+        # it across slots (ekf.py).
+        TA = -int(l_min) + TA_AFTER_ZERO_DELAY
+        global _ta_printed, last_channel_ta
+        if not _ta_printed:
+            print(f"[TA] receiver sampling offset = {TA} samples (zero-delay tap + {TA_AFTER_ZERO_DELAY}) in every slot", flush=True)
+            _ta_printed = True
+        if tf.size(external_channel) == 0:
+            h_taps = np.asarray(h_time[0, 0, :, 0, :, 0, :])           # (n_ants, n_users, l_tot), first sample
+            lags = np.arange(h_taps.shape[-1]) - TA
+            H_band = np.einsum('aul,kl->kau', h_taps,
+                               np.exp(-2j * np.pi * np.outer(np.arange(conf.num_res), lags) / FFT_size))
+            last_channel_ta = {'strongest_tap': lags[(np.abs(h_taps) ** 2).sum(axis=0).argmax(axis=-1)],
+                               'delay': band_delay(H_band)}
         no = tf.convert_to_tensor(float(noise_var))
         y_out = np.zeros([1,1,conf.n_ants,NUM_SAMPLES_PER_SLOT*num_slots],dtype=np.complex128)
         for slot in range(num_slots):

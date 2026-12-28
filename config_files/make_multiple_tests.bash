@@ -43,6 +43,7 @@ escnn_load_freeze_vals=(
 # 'all'
 # 'first_conv_only'
 # 'first_conv_and_scale_only'
+# 'escnn_two_layers'
  'none'
 )
 
@@ -265,6 +266,7 @@ for seed in "${seeds[@]}"; do
                                                         scale)          freeze_tag="frscale" ;;
                                                         first_conv)     freeze_tag="frfc1" ;;
                                                         second_conv)    freeze_tag="frfc2" ;;
+                                                        escnn_two_layers) freeze_tag="fr2l" ;;
                                                         last_conv)      freeze_tag="frfc3" ;;
                                                         all)            freeze_tag="frall" ;;
                                                         scale_only)     freeze_tag="frscaleo" ;;

@@ -69,7 +69,7 @@ run_sphere: False
 run_tdcnn: False
 run_tdfdcnn: False
 run_jointllr: False
-which_augment: 'AUGMENT_LMMSE'  # also 'ONLY_DEEPSIC' (evaluate.py + ekf.py): no ESCNN at all, DeepSIC + LMMSE reference, uncoded (no LDPC/BLER, mcs only sets the modulation). evaluate.py: trains DeepSIC, save_escnn_weights saves a DeepSIC-only checkpoint (DSONLY). ekf.py: DeepSIC tracked with ESCNN's EKF and escnn_ekf_* settings (weights_track_mode 'ekfit', or 'ekfis' = causal: scored before the update) or frozen ('notrack'), loaded from a DSONLY or else an aDEEPSIC checkpoint
+which_augment: 'AUGMENT_LMMSE'  # also 'ONLY_DEEPSIC' (evaluate.py + ekf.py): no ESCNN at all, DeepSIC + LMMSE reference, LDPC-coded like ESCNN (BER/BLER/MI). evaluate.py: trains DeepSIC, save_escnn_weights saves a DeepSIC-only checkpoint (DSONLY). ekf.py: DeepSIC tracked with ESCNN's EKF and escnn_ekf_* settings (weights_track_mode 'ekfit', or 'ekfis' = causal: scored before the update), with AURA's EKF and its default settings ('aura', causal) or frozen ('notrack'), loaded from a DSONLY or else an aDEEPSIC checkpoint
 override_augment_with_lmmse: False
 
 mhsa_no_probs: True
@@ -102,7 +102,7 @@ save_escnn_weights: True  # Save trained ESCNN weights to Scratchpad/<params>_<t
 load_escnn_weights_tag: '' 
 load_escnn_weights_snr_override: null
 load_escnn_weights_snr_max_override: null
-escnn_load_freeze: 'none'  # 'none', 'scale', 'last_conv', 'scale_only', 'last_conv_only', 'first_conv_only', 'first_conv_and_scale_only', 'all'
+escnn_load_freeze: 'none'  # 'none', 'scale', 'last_conv', 'scale_only', 'last_conv_only', 'first_conv_only', 'first_conv_and_scale_only', 'all', 'second_conv', 'escnn_two_layers' (2-layer ESCNN in training, inference and tracking: fc2 always skipped)
 
 # ESCNN EKF tracking (ekf.py only): unsupervised, syndrome-driven test-time adaptation of
 # whichever params escnn_load_freeze leaves unfrozen - requires load_escnn_weights_tag to be

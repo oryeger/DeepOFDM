@@ -436,6 +436,26 @@ def resolve_load_weights_primary() -> str:
     return primary
 
 
+def escnn_two_layers_mode() -> bool:
+    """True when this run's ESCNN is the 2-layer one (escnn_load_freeze='escnn_two_layers'). Its
+    checkpoints carry a _frz=2l token (so also their own tag), since the state_dict shapes are those of the
+    3-layer network and a mixed-up load would not fail by itself."""
+    return getattr(conf, 'escnn_load_freeze', 'none') == 'escnn_two_layers' and conf.which_augment != 'ONLY_DEEPSIC'
+
+
+def _escnn_arch_tokens() -> str:
+    """Checkpoint-name tokens of a non-default ESCNN architecture: _frz=2l (2 layers), _noSc (scale_input=False).
+    '' for the default one, so existing names and tags are unchanged. Result names carry the same _noSc,
+    but the 2 layers as frz=2l."""
+    return ('_frz=2l' if escnn_two_layers_mode() else '') + escnn_no_scale_token()
+
+
+def escnn_no_scale_token() -> str:
+    """'_noSc' when ESCNN runs without its element-wise scale (scale_input=False), else ''. Used in the
+    checkpoint names and in evaluate.py's / ekf.py's result names."""
+    return '_noSc' if not conf.scale_input and conf.which_augment != 'ONLY_DEEPSIC' else ''
+
+
 def _build_escnn_filename_suffix(chan_text, mod_text, train_samples, n_users, epochs, iterations,
                                   code_rate, pilot_data_ratio, corr_level) -> str:
     """
@@ -475,7 +495,7 @@ def _build_escnn_filename_suffix(chan_text, mod_text, train_samples, n_users, ep
     title_string = title_string + '_wd=' + str(getattr(conf, 'escnn_weight_decay', 0.0))
     title_string = title_string + '_iqg=' + str(getattr(conf, 'iqmm_gain', 0))
     title_string = title_string + '_iqp=' + str(getattr(conf, 'iqmm_phase', 0))
-    return title_string
+    return title_string + _escnn_arch_tokens()
 
 
 def _escnn_weights_tag(suffix: str) -> str:
@@ -498,12 +518,13 @@ def _build_results_title(chan_text, mod_text, train_samples, n_users, epochs, it
     corr_level = getattr(conf, 'spatial_correlation', 'none')
     title_string = _build_escnn_filename_suffix(chan_text, mod_text, train_samples, n_users, epochs, iterations,
                                                  code_rate if conf.mcs > -1 else None, pilot_data_ratio, corr_level)
+    title_string = title_string.removesuffix(_escnn_arch_tokens())   # _noSc is added after frz= below, 2 layers = frz=2l
     _iqg, _iqp = getattr(conf, 'iqmm_gain', 0), getattr(conf, 'iqmm_phase', 0)
     if _iqg == 0 and _iqp == 0:
         title_string = title_string.replace('_iqg=' + str(_iqg) + '_iqp=' + str(_iqp), '', 1)
     freeze_codes = {'none': 'n', 'scale': 'sc', 'first_conv': 'fc1', 'second_conv': 'fc2', 'last_conv': 'fc3',
                     'scale_only': 'so', 'last_conv_only': 'lco', 'first_conv_only': 'fco',
-                    'first_conv_and_scale_only': 'f', 'all': 'a'}
+                    'first_conv_and_scale_only': 'f', 'escnn_two_layers': '2l', 'all': 'a'}
     if conf.load_escnn_weights_tag:
         title_string = title_string + '_r=' + conf.load_escnn_weights_tag
         # Cross-primary load (load_escnn_weights_primary): record the primary the loaded
@@ -515,6 +536,7 @@ def _build_results_title(chan_text, mod_text, train_samples, n_users, epochs, it
                          'AUGMENT_DEEPRX': 'DRX', 'NO_AUGMENT': 'NOAUG'}
             title_string = title_string + '_wp=' + _wp_short.get(_wp, _wp)
     title_string = title_string + '_frz=' + freeze_codes.get(conf.escnn_load_freeze, conf.escnn_load_freeze)
+    title_string = title_string + escnn_no_scale_token()
     if conf.save_escnn_weights and weights_tag:
         title_string = title_string + '_w=' + weights_tag
     _tl_short = {'gfmi': 'gf', 'bce': 'bce', 'tent': 'tent', 'tsyn': 'tsyn'}
@@ -584,6 +606,11 @@ def check_weights_augment_match(path: str, which_augment: str):
             f"which_augment={which_augment!r} - ESCNN/DeepSIC/DeepRx weights are augment-specific "
             f"(the prior distribution they were trained against differs), refusing to load a "
             f"mismatched checkpoint.")
+    if ('_frz=2l_' in name) != escnn_two_layers_mode():
+        raise ValueError(
+            f"Checkpoint {name!r} is a {'2' if '_frz=2l_' in name else '3'}-layer ESCNN but this run has "
+            f"escnn_load_freeze={conf.escnn_load_freeze!r} - use 'escnn_two_layers' with 2-layer (_frz=2l) "
+            f"checkpoints, and only with them.")
 
 
 def _find_clip_in_filename(name: str):
@@ -785,6 +812,8 @@ def resolve_auto_escnn_weights_tag():
             ('iqmm_phase', _num(r'_iqp=([^_]+)', name, float) == cur_iqmm_phase, _num(r'_iqp=([^_]+)', name, float)),
             ('cfo', _num(r'_cfo=([^_]+)_', name, float) == cur_effective_cfo, _num(r'_cfo=([^_]+)_', name, float)),
             ('clip', file_clip is not None and file_clip == cur_clip, file_clip),
+            ('two_layers', ('_frz=2l_' in name) == escnn_two_layers_mode(), '_frz=2l_' in name),
+            ('no_scale', ('_noSc_' in name) == ('_noSc' in _escnn_arch_tokens()), '_noSc_' in name),
             # make_64QAM_16QAM_percentage (the filename's _%_ token) must match this run's, so e.g. a 0%
             # run never picks up weights from a 100% run (trained on a lower modulation only, inside a
             # mod_pilot-sized network). A file without a _%_ token is treated as 0%. load_pct is this
@@ -869,11 +898,10 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
         conf.set_value('separate_pilots', False)
 
     # which_augment='ONLY_DEEPSIC': no ESCNN at all (not trained, run, scored, plotted or saved) -
-    # DeepSIC is trained on the pilots and scored against LMMSE, uncoded (no LDPC/CRC, no BLER),
-    # and with save_escnn_weights its weights alone are saved to Scratchpad/weights (a 'deepsic'
-    # entry, the file named with the DSONLY augment token) for ekf.py's ONLY_DEEPSIC mode. Uncoded
-    # reuses the existing mcs <= -1 path: mcs only sets the modulation, so it is turned into
-    # mod_data here and mcs is set to -1 for the rest of the run.
+    # DeepSIC is trained on the pilots and scored against LMMSE (BER/BLER/MI, LDPC+CRC coded like every
+    # other detector here), and with save_escnn_weights its weights alone are saved to
+    # Scratchpad/weights (a 'deepsic' entry, the file named with the DSONLY augment token) for
+    # ekf.py's ONLY_DEEPSIC mode.
     deepsic_only = conf.which_augment == 'ONLY_DEEPSIC'
     if deepsic_only:
         if conf.load_escnn_weights_tag:
@@ -882,13 +910,7 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
         if conf.run_tdcnn or conf.run_tdfdcnn or conf.use_film:
             raise ValueError("which_augment=ONLY_DEEPSIC: run_tdcnn/run_tdfdcnn/use_film read ESCNN's "
                              "outputs - set them off.")
-        if conf.mcs > -1:
-            _qm_dso, _ = get_mcs(conf.mcs)
-            conf.set_value('mod_data', int(2 ** int(_qm_dso)))
-            print(f"[ONLY_DEEPSIC] uncoded: mcs={conf.mcs} -> mod_data={conf.mod_data}, mcs set to -1 "
-                  f"(no LDPC/CRC, no BLER)", flush=True)
-            conf.set_value('mcs', -1)
-        elif not hasattr(conf, 'mod_data'):
+        if conf.mcs <= -1 and not hasattr(conf, 'mod_data'):
             raise ValueError("which_augment=ONLY_DEEPSIC with mcs=-1 needs mod_data set.")
 
     if conf.mcs > -1:
@@ -1730,7 +1752,8 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                 # load_frozen_augment_weights reads.
                 corr_level = getattr(conf, 'spatial_correlation', 'none')
                 weights_suffix = _build_escnn_filename_suffix(chan_text, mod_text, train_samples, n_users, epochs,
-                                                               iterations, None, pilot_data_ratio, corr_level)
+                                                               iterations, code_rate if conf.mcs > -1 else None,
+                                                               pilot_data_ratio, corr_level)
                 weights_tag = _escnn_weights_tag(weights_suffix + '_s=' + str(conf.channel_seed))
                 _saved_weights_tag = weights_tag
                 weights_dir = os.path.abspath(os.path.join(os.getcwd(), '..', 'Scratchpad', 'weights'))
@@ -2198,19 +2221,20 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                     llr_all_res_jointllr = np.zeros((n_users, int(tx_data.shape[0] * conf.num_res)))
                     for re in range(conf.num_res):
                         # ESCNN
-                        if pilot_data_ratio<=1:
-                            llr_cur_re = llrs_mat_list[iteration][:, :, re, :]
-                        else:
-                            llr_cur_re = llrs_mat_list[iteration][:, relevant_indices(llrs_mat_list[iteration].shape[1],pilot_data_ratio), re, :]
+                        if not deepsic_only:
+                            if pilot_data_ratio<=1:
+                                llr_cur_re = llrs_mat_list[iteration][:, :, re, :]
+                            else:
+                                llr_cur_re = llrs_mat_list[iteration][:, relevant_indices(llrs_mat_list[iteration].shape[1],pilot_data_ratio), re, :]
 
-                        if pilot_data_ratio == 1.5:
-                            llr_cur_re[:, 1::2, :] *= -1
+                            if pilot_data_ratio == 1.5:
+                                llr_cur_re[:, 1::2, :] *= -1
 
-                        llr_cur_re = llr_cur_re.squeeze(-1)
-                        llr_cur_re = llr_cur_re.reshape(int(tx_data_for_ber.shape[0] / num_bits_data), n_users,
-                                                        num_bits_data).swapaxes(1, 2).reshape(
-                            tx_data_for_ber.shape[0], n_users)
-                        llr_all_res[:, re::conf.num_res] = llr_cur_re.swapaxes(0, 1).cpu()
+                            llr_cur_re = llr_cur_re.squeeze(-1)
+                            llr_cur_re = llr_cur_re.reshape(int(tx_data_for_ber.shape[0] / num_bits_data), n_users,
+                                                            num_bits_data).swapaxes(1, 2).reshape(
+                                tx_data_for_ber.shape[0], n_users)
+                            llr_all_res[:, re::conf.num_res] = llr_cur_re.swapaxes(0, 1).cpu()
 
                         # TDFDCNN
                         if conf.run_tdfdcnn:
@@ -2303,12 +2327,13 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                     crc_count_deeprx_user = [0] * n_users
                     crc_count_deepsic_user = [0] * n_users
                     for slot in range(num_slots):
-                        decodedwords = codec.decode(llr_all_res[:, slot * ldpc_n:(slot + 1) * ldpc_n])
-                        crc_out = crc.decode(decodedwords)
-                        crc_fail = crc_fail_mask(decodedwords, crc_out)
-                        crc_count += crc_fail.astype(int).sum()
-                        for u in range(n_users):
-                            crc_count_user[u] += int(crc_fail[u])
+                        if not deepsic_only:   # ESCNN
+                            decodedwords = codec.decode(llr_all_res[:, slot * ldpc_n:(slot + 1) * ldpc_n])
+                            crc_out = crc.decode(decodedwords)
+                            crc_fail = crc_fail_mask(decodedwords, crc_out)
+                            crc_count += crc_fail.astype(int).sum()
+                            for u in range(n_users):
+                                crc_count_user[u] += int(crc_fail[u])
                         if conf.run_tdfdcnn:
                             decodedwords_tdfdcnn = codec.decode(llr_all_res_tdfdcnn[:, slot * ldpc_n:(slot + 1) * ldpc_n])
                             crc_out_tdfdcnn = crc.decode(decodedwords_tdfdcnn)
@@ -2350,10 +2375,11 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                             decodedwords_jointllr = codec.decode(llr_all_res_jointllr[:, slot * ldpc_n:(slot + 1) * ldpc_n])
                             crc_out_jointllr = crc.decode(decodedwords_jointllr)
                             crc_count_jointllr += crc_fail_mask(decodedwords_jointllr, crc_out_jointllr).astype(int).sum()
-                    bler_list[iteration] = crc_count / (num_slots * n_users)
-                    total_bler_list[iteration].append(bler_list[iteration])
-                    for u in range(n_users):
-                        total_bler_user_lists[u][iteration].append(crc_count_user[u] / num_slots)
+                    if not deepsic_only:   # ESCNN
+                        bler_list[iteration] = crc_count / (num_slots * n_users)
+                        total_bler_list[iteration].append(bler_list[iteration])
+                        for u in range(n_users):
+                            total_bler_user_lists[u][iteration].append(crc_count_user[u] / num_slots)
 
                     if conf.run_tdfdcnn:
                         bler_tdfdcnn_list[iteration] = crc_count_tdfdcnn / (num_slots * n_users)
@@ -2421,11 +2447,12 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                             tx_aligned = tx_data.cpu().numpy().transpose(1, 0, 2).reshape(n_users, -1)
                             tx_aligned_for_ber = tx_data_for_ber.cpu().numpy().transpose(1, 0, 2).reshape(n_users, -1)
 
-                        mi = calc_mi_from_ldpc(tx_aligned_for_ber, llr_all_res)
-                        total_mi_list[iteration].append(mi)
-                        for u in range(n_users):
-                            mi_u = calc_mi_from_ldpc(tx_aligned_for_ber, llr_all_res, user_idx=u)
-                            total_mi_user_lists[u][iteration].append(mi_u)
+                        if not deepsic_only:   # ESCNN
+                            mi = calc_mi_from_ldpc(tx_aligned_for_ber, llr_all_res)
+                            total_mi_list[iteration].append(mi)
+                            for u in range(n_users):
+                                mi_u = calc_mi_from_ldpc(tx_aligned_for_ber, llr_all_res, user_idx=u)
+                                total_mi_user_lists[u][iteration].append(mi_u)
 
                         if run_deepsic:
                             mi_deepsic = calc_mi_from_ldpc(tx_aligned, llr_all_res_deepsic)
@@ -2464,9 +2491,10 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                             tx_aligned = tx_data.cpu().numpy().transpose(1, 0, 2).reshape(n_users, -1)
                             tx_aligned_for_ber = tx_data_for_ber.cpu().numpy().transpose(1, 0, 2).reshape(n_users, -1)
 
-                        total_ece_list[iteration].append(calc_ece_from_ldpc(tx_aligned_for_ber, llr_all_res))
-                        for u in range(n_users):
-                            total_ece_user_lists[u][iteration].append(calc_ece_from_ldpc(tx_aligned_for_ber, llr_all_res, user_idx=u))
+                        if not deepsic_only:   # ESCNN
+                            total_ece_list[iteration].append(calc_ece_from_ldpc(tx_aligned_for_ber, llr_all_res))
+                            for u in range(n_users):
+                                total_ece_user_lists[u][iteration].append(calc_ece_from_ldpc(tx_aligned_for_ber, llr_all_res, user_idx=u))
 
                         if run_deepsic:
                             total_ece_deepsic_list[iteration].append(calc_ece_from_ldpc(tx_aligned, llr_all_res_deepsic))

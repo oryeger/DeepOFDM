@@ -70,6 +70,16 @@ MODE_SLOT = {"ekfcrc": 0, "ekfbp": 1, "ekfh": 2, "ekfht": 3, "ekfi": 4, "sgdsbp"
 # compared runs have ECE files - see make_figure; table_rows likewise adds <mode>_ECE columns only then.
 METRICS = [("BLER", "_bler", "log", "mean"), ("MI", "_mi", "linear", "mean"),
            ("BER", "", "log", "mean"), ("ECE", "_ece", "log", "mean")]
+# Panel order of the 2x2 figure drawn when all four metrics are present (row by row); with fewer, the
+# panels stay in one row in METRICS order. Figure only - the table columns keep the METRICS order.
+GRID_ORDER = ("BLER", "BER", "ECE", "MI")
+# Low percentile of the per-group MI, drawn (thick) on the MI panel next to the MI over all groups together
+# (thin; _mi.csv's mi_all_* columns, else the mean of the rows): a group decodes by its own MI, so a few bad
+# groups set the BLER floor while the run's MI still looks high. Per seed: the
+# percentile over that seed's rows, then averaged over the seeds like every other metric. Only for _mi.csv
+# files with one row per group (ekf.py) - single-row ones (evaluate.py) keep the run's MI alone.
+PCT_METRIC = ("MI_P", "_mi", "linear", "pct")
+MI_PCT = 1.0   # --mi-pct Q (here and in build_analysis.py)
 NAME_RE = re.compile(r"^(\d{8}_\d{4})_(.*)_s=(\d+)_SNR=(-?\d+)(_bler|_mi|_ece)?\.csv$")
 
 
@@ -82,7 +92,7 @@ def _metrics_present(data, modes, has_bler=True):
 
 # ONLY_DEEPSIC (evaluate.py/ekf.py which_augment=ONLY_DEEPSIC; filename token DSONLY in evaluate.py
 # names, aug=DSONLY in ekf.py names): there is no ESCNN - DeepSIC is the receiver the modes track,
-# LMMSE the reference, and the runs are uncoded (no _bler.csv).
+# LMMSE the reference. Runs from before 2026-12-25, and mcs=-1 ones, are uncoded (no _bler.csv).
 ONLY_DEEPSIC_TOKENS = {"DSONLY", "aug=DSONLY", "ONLY_DEEPSIC", "aug=ONLY_DEEPSIC"}
 
 
@@ -110,6 +120,15 @@ LEADING_FILL_MIN_BLER = 0.99
 # applied to every panel. The kept/dropped seeds go into the figure title. If no seed is complete
 # (e.g. a single seed missing points of a listed mode), nothing is drawn for that table.
 DROP_INCOMPLETE_SEEDS = True
+
+
+def set_mi_pct(q):
+    """--mi-pct Q: the percentile of the per-group MI drawn next to the run's MI (0..100)."""
+    global MI_PCT
+    q = float(q)
+    if not 0 <= q <= 100:
+        raise ValueError(f"--mi-pct {q:g}: must be in 0..100")
+    MI_PCT = q
 
 
 def set_interp(on):
@@ -158,6 +177,9 @@ def _record(store, name, read_fn):
     df = pd.read_csv(read_fn())
     # evaluate.py CSVs hold some cells as 'tensor(0.1227)'
     num = lambda c: np.array([_to_float_cell(v) for v in df[c]], dtype=float)
+    # ekf.py's _mi.csv: the MI over all groups together, repeated on every row (None: file without it)
+    mi_all = lambda c: (float(num(c.replace("total_ber_", "mi_all_", 1))[0])
+                        if c.replace("total_ber_", "mi_all_", 1) in df else None)
     if ONLY_DEEPSIC_TOKENS & set(config.split("_")):
         # tracked receiver = DeepSIC: ekf.py's total_ber_deepsic, or evaluate.py's last iteration
         trk = "total_ber_deepsic"
@@ -166,7 +188,8 @@ def _record(store, name, read_fn):
             if not its:
                 return
             trk = f"total_ber_deepsic_{max(its)}"
-        store[key] = (ts, num(trk), num("total_ber_lmmse"), "LMMSE", "DeepSIC")
+        store[key] = (ts, num(trk), num("total_ber_lmmse"), "LMMSE", "DeepSIC",
+                      (mi_all(trk), mi_all("total_ber_lmmse")))
         return
     # ekf.py names the primary 'aug=aLMMSE', evaluate.py as a bare 'aDEEPSIC' token
     aug = next((t[4:] if t.startswith("aug=") else t for t in config.split("_")
@@ -180,7 +203,8 @@ def _record(store, name, read_fn):
             col = f"{col}_{max(its)}"
     if f"total_ber_{col}" not in df:
         col, ref_name = "lmmse", "LMMSE"
-    store[key] = (ts, num("total_ber_1"), num(f"total_ber_{col}"), ref_name, "ESCNN")
+    store[key] = (ts, num("total_ber_1"), num(f"total_ber_{col}"), ref_name, "ESCNN",
+                  (mi_all("total_ber_1"), mi_all(f"total_ber_{col}")))
 
 
 def zip_path(name):
@@ -191,7 +215,8 @@ def zip_path(name):
 
 
 def load(zipfile=None):
-    """-> {(config, kind, seed, snr): (ts, escnn_per_group, ref_per_group, ref_name, tracked_name)}
+    """-> {(config, kind, seed, snr): (ts, escnn_per_group, ref_per_group, ref_name, tracked_name,
+    (escnn_mi_all, ref_mi_all))} (mi_all: MI over all groups together, _mi.csv only, None if not in the file)
     (tracked_name: 'ESCNN', or 'DeepSIC' for ONLY_DEEPSIC runs - whose escnn_per_group is DeepSIC's)
     From the given archive only, or (zipfile=None) from the loose Scratchpad CSVs only."""
     store = {}
@@ -299,7 +324,8 @@ def aggregate(store, chosen, modes, title="", seeds=None, snr_range=None, incomp
     cfgs = lambda v: (v,) if isinstance(v, str) else tuple(v)
 
     # aggregate: data[mode][metric][snr] -> (escnn, ref, n_seeds); ref = primary receiver (see AUG_REF)
-    data = {m: {met: {} for met, *_ in METRICS} for m in modes}
+    metrics = METRICS + [PCT_METRIC]
+    data = {m: {met: {} for met, *_ in metrics} for m in modes}
     # Pass 1: per (mode, metric), every seed's curve, interior gaps filled (INTERPOLATE_MISSING_PER_SEED).
     curves = {m: {} for m in modes}    # mode -> met -> {seed: {snr: (escnn, ref)}}
     filled = {m: {} for m in modes}    # mode -> {seed: SNRs of its interpolated BLER points}
@@ -311,11 +337,17 @@ def aggregate(store, chosen, modes, title="", seeds=None, snr_range=None, incomp
                               and (snr_range is None or snr_range[0] <= snr <= snr_range[1])})
                 for _, kind, _, _ in METRICS}
     for mode, config in chosen.items():
-        for met, kind, scale, agg in METRICS:
+        for met, kind, scale, agg in metrics:
             per_seed = collections.defaultdict(dict)
-            for (c, k, seed, snr), (ts, e, l, *_) in store.items():
+            for (c, k, seed, snr), (ts, e, l, _, _, all_) in store.items():
                 if c in cfgs(config) and k == kind and (seeds is None or seed in seeds)                         and (snr_range is None or snr_range[0] <= snr <= snr_range[1]):
-                    per_seed[seed][snr] = (e.mean(), l.mean())
+                    if agg == "pct":
+                        if len(e) > 1:
+                            per_seed[seed][snr] = (np.percentile(e, MI_PCT), np.percentile(l, MI_PCT))
+                    elif all_[0] is not None:   # MI over all groups together, instead of the mean of the rows
+                        per_seed[seed][snr] = all_
+                    else:
+                        per_seed[seed][snr] = (e.mean(), l.mean())
             if INTERPOLATE_MISSING_PER_SEED:
                 want = want_all[kind]
                 for seed, d in per_seed.items():
@@ -396,10 +428,10 @@ def aggregate(store, chosen, modes, title="", seeds=None, snr_range=None, incomp
                     if sd in keep and (s if m not in grids else s & grids[m])} for m in modes}
 
     # aggregate: data[mode][metric][snr] -> (escnn, ref, n_seeds); ref = primary receiver (see AUG_REF)
-    data = {m: {met: {} for met, *_ in METRICS} for m in modes}
+    data = {m: {met: {} for met, *_ in metrics} for m in modes}
     n_partial = collections.Counter()   # incomplete="all": (mode) -> BLER points not drawn (some seed lacks them)
     for mode in modes:
-        for met, *_ in METRICS:
+        for met, *_ in metrics:
             per_snr = collections.defaultdict(list)
             for sd, d in curves[mode][met].items():
                 if sd not in keep:
@@ -481,6 +513,8 @@ def table_rows(agg):
         for mode in modes:
             for met, *_ in _metrics_present(data, modes, agg.get("has_bler", True)):
                 row[f"{mode}_{met}"] = data[mode][met].get(s, (np.nan,) * 3)[0]
+            if any(data[md]["MI_P"] for md in modes):   # after the mode's other columns: <mode>_MI_P1
+                row[f"{mode}_MI_P{MI_PCT:g}"] = data[mode]["MI_P"].get(s, (np.nan,) * 3)[0]
         rows.append(row)
     return rows
 
@@ -514,19 +548,33 @@ def make_figure(store, chosen, modes, title, out, seeds=None, table=False, snr_r
     step = min(np.diff(grid)) if len(grid) > 1 else 0
     slot = mode_slots(all_modes)
     mets = _metrics_present(data, modes, a["has_bler"])
-    fig, axes = plt.subplots(1, len(mets), figsize=(6 * len(mets), 5.4))
-    axes = np.atleast_1d(axes)   # a single panel (e.g. uncoded with calc_mi off) is a bare Axes
+    if len(mets) == len(GRID_ORDER):
+        mets = sorted(mets, key=lambda m: GRID_ORDER.index(m[0]))
+        fig, axes = plt.subplots(2, 2, figsize=(14, 10.8))
+    else:
+        fig, axes = plt.subplots(1, len(mets), figsize=(6 * len(mets), 5.4))
+    axes = np.atleast_1d(axes).ravel()   # a single panel (e.g. uncoded with calc_mi off) is a bare Axes
     for ax, (met, _, scale, _) in zip(axes, mets):
-        ref = data[modes[0]][met]
+        # MI panel: the percentile over the groups is the main (thick) curve, the run's MI a thin line of
+        # the same color - when the CSVs have per-group rows (see PCT_METRIC)
+        pct = met == "MI" and any(data[m]["MI_P"] for m in modes)
+        main, lw = ("MI_P", 2.4) if pct else (met, 2)
+        if pct:
+            mean_ref = data[modes[0]][met]
+            ax.plot(grid, [mean_ref[s][1] if s in mean_ref else np.nan for s in grid], color=LMMSE_COLOR, ls="--", lw=1)
+        ref = data[modes[0]][main]
         lab = ref_name
         if met == "BLER":
             rs = sorted(ref)
             lab += bler10_label(rs, [ref[s][1] for s in rs], step)
         ax.plot(grid, [ref[s][1] if s in ref else np.nan for s in grid],
-                color=LMMSE_COLOR, ls="--", lw=1.5, label=lab)
+                color=LMMSE_COLOR, ls="--", lw=2.4 if pct else 1.5, label=lab)
         for mode in modes:
             i = slot[mode]   # fixed per mode name - same color/marker in every figure
-            d = data[mode][met]
+            if pct:
+                mean_d = data[mode][met]
+                ax.plot(grid, [mean_d[s][0] if s in mean_d else np.nan for s in grid], color=COLORS[i], lw=1)
+            d = data[mode][main]
             snrs = sorted(d)
             lab = mode
             if met == "BLER":
@@ -539,20 +587,29 @@ def make_figure(store, chosen, modes, title, out, seeds=None, table=False, snr_r
             if n_interp[mode]:
                 lab += f"  [{n_interp[mode]} interp]"
             ax.plot(grid, [d[s][0] if s in d else np.nan for s in grid], color=COLORS[i],
-                    marker=MARKERS[i], ms=6, lw=2, label=lab)
+                    marker=MARKERS[i], ms=6, lw=lw, label=lab)
         if scale == "log":
             ax.set_yscale("log")
             if met == "BLER":   # always show at least down to 1e-2 (lower if the data goes lower)
                 ax.set_ylim(bottom=min(ax.get_ylim()[0], 1e-2))
         else:
-            ax.set_ylim(0, 1)
+            ax.set_ylim(-0.02 if pct else 0, 1.02 if pct else 1)   # P can sit at exactly 0
             if rate is not None:   # MI panels: a group needs MI above R to decode
                 ax.axhline(rate, color="k", ls=":", lw=1.2, label=f"R={rate:g}")
         ax.set_xlabel("SNR (dB)")
         ax.set_ylabel(f"{met} ({a.get('tracked_name', 'ESCNN')})")
         ax.grid(True, which="major", color="#e4e4e0", lw=0.8)
         ax.grid(True, which="minor", color="#f1f1ee", lw=0.5)
-        ax.legend(fontsize=9, frameon=False, loc="lower left")
+        if pct:   # curves fill the whole panel - legend below it
+            ax.plot([], [], color="#555555", lw=2.6, label=f"thick: P{MI_PCT:g} over the slots")
+            has_all = all(v[5][0] is not None or len(v[1]) == 1 for (c, k, *_), v in store.items()
+                          if k == "_mi" and any(c in cfgs(chosen[m]) for m in modes))
+            ax.plot([], [], color="#555555", lw=1,
+                    label="thin: MI over all slots" if has_all else "thin: mean over the slots")
+            ax.set_ylabel(f"per-slot MI ({a.get('tracked_name', 'ESCNN')})")
+            ax.legend(fontsize=9, frameon=False, ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.12))
+        else:
+            ax.legend(fontsize=9, frameon=False, loc="lower left")
     fig.suptitle(title, fontsize=12)
     fig.tight_layout()
 
@@ -586,8 +643,11 @@ def main():
                     help="do not open the figure in Paint")
     ap.add_argument("--interp", action="store_true",
                     help="fill missing per-seed SNRs (interior interpolation + leading BLER=1); default: raw, no filling")
+    ap.add_argument("--mi-pct", type=float, default=MI_PCT, metavar="Q",
+                    help="percentile of the per-slot MI drawn next to the MI over all slots (default: %(default)g)")
     args = ap.parse_args()
     set_interp(args.interp)
+    set_mi_pct(args.mi_pct)
     if len(args.modes) > len(COLORS):
         sys.exit(f"at most {len(COLORS)} modes per figure (fixed categorical palette) - split into two figures")
 

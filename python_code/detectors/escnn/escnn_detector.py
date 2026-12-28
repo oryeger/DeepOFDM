@@ -134,8 +134,10 @@ class ESCNNDetector(nn.Module):
         # When loading weights the frozen layers contribute their loaded values as before.
         self._bypass_scale = (not loading_weights) and freeze_mode in (
             "scale", "last_conv_only", "first_conv_only", "all")
-        self._bypass_fc2 = (not loading_weights) and freeze_mode in (
-            "second_conv", "scale_only", "last_conv_only", "first_conv_only", "first_conv_and_scale_only", "all")
+        # 'escnn_two_layers' is an architecture, not only a freeze: fc2 is skipped with loaded weights too
+        # (same network as training from scratch with 'second_conv').
+        self._bypass_fc2 = freeze_mode == "escnn_two_layers" or ((not loading_weights) and freeze_mode in (
+            "second_conv", "scale_only", "last_conv_only", "first_conv_only", "first_conv_and_scale_only", "all"))
         self.set_load_freeze(freeze_mode)
 
         # --------- reviewer-ablation baselines (esllrsy / esllrs) ---------
@@ -239,7 +241,7 @@ class ESCNNDetector(nn.Module):
         elif self._load_freeze_mode == "first_conv":
             for p in self.fc1.parameters():
                 p.requires_grad = False
-        elif self._load_freeze_mode == "second_conv":
+        elif self._load_freeze_mode in ("second_conv", "escnn_two_layers"):
             for p in self.fc2.parameters():
                 p.requires_grad = False
         elif self._load_freeze_mode == "scale_only":
@@ -282,6 +284,8 @@ class ESCNNDetector(nn.Module):
           'scale'              - bypass scale
           'first_conv'         - freeze fc1
           'second_conv'        - bypass fc2
+          'escnn_two_layers'   - 2-layer ESCNN: fc2 always bypassed, also after loading weights (which must
+                                 come from a 2-layer checkpoint, _frz=2l in its name); scale, fc1, fc3 train
           'last_conv'          - freeze fc3
           'scale_only'         - bypass scale+fc2, freeze fc1+fc3
           'last_conv_only'     - bypass scale+fc2, freeze fc1  (only fc3 trains)
@@ -289,14 +293,14 @@ class ESCNNDetector(nn.Module):
           'first_conv_and_scale_only' - bypass fc2, freeze fc3  (fc1 and scale train)
           'all'                - bypass scale+fc2, freeze fc1+fc3
         """
-        assert mode in ["none", "scale", "first_conv", "second_conv", "last_conv",
+        assert mode in ["none", "scale", "first_conv", "second_conv", "escnn_two_layers", "last_conv",
                          "scale_only", "last_conv_only", "first_conv_only",
                          "first_conv_and_scale_only", "all"]
         self._load_freeze_mode = mode
         for p in self.fc1.parameters():
             p.requires_grad = mode not in ("all", "scale_only", "last_conv_only", "first_conv")
         for p in self.fc2.parameters():
-            p.requires_grad = mode not in ("all", "scale_only", "last_conv_only", "second_conv", "first_conv_only", "first_conv_and_scale_only")
+            p.requires_grad = mode not in ("all", "scale_only", "last_conv_only", "second_conv", "escnn_two_layers", "first_conv_only", "first_conv_and_scale_only")
         for p in self.fc3.parameters():
             p.requires_grad = mode not in ("all", "last_conv", "scale_only", "first_conv_only", "first_conv_and_scale_only")
         if self.scale is not None:

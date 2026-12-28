@@ -260,6 +260,7 @@ Tracking modes (`weights_track_mode`):
 | `ekfit` | EKF updated with each scored slot's own true bits before that slot is scored. Optimistic genie reference for `ekfht`. |
 | `ekfis` | Causal genie. Same true bits as `ekfit`, but the slot is scored first and the update affects only later groups. Equivalent to `ekfcrc` with every label correct. |
 | `sgdbceit` | SGD counterpart of `ekfit`: BCE on the scored slots' own true bits before scoring. |
+| `sgdis` | SGD counterpart of `ekfis`: the same BCE as `sgdbceit`, but the slot is scored first and the update affects only later groups. |
 
 **No adaptation:**
 

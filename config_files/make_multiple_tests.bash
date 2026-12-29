@@ -9,18 +9,23 @@ fi
 input_file=$1
 base_name=$(basename "$input_file" .yaml)
 
-cur_str=tbl3  # written as-is into every generated config's cur_str: (not swept - one value for the whole batch)
+cur_str=ices  # written as-is into every generated config's cur_str: (not swept - one value for the whole batch)
 
 # ---------------- Parameters ----------------
 # seeds=(17 41 58 123 912 1011 1806 3008 )
 #seeds=(123)
-#seeds=(123 17 41 58 1505 1807 1011 1809 3008 1806) 
-#seeds=(1807 1806 1505 1809 0912 1011) 
-seeds=(123 17 41 58)
-snrs=($(seq 12 24))
-cfos=(0.15)
-cfo_drift_vals=(0.0)
-speed_vals=(0)
+#seeds=(123 17 41 58)
+#seeds=(123 17 41 58 1505 1807 1011 1809 3008 1806)
+#seeds=(1807 1806)
+seeds=(17)
+#seeds=(1807 1011)
+#snrs=($(seq -5 40))
+snrs=($(seq 0 35))
+#snrs=(27)
+#snrs=(36)
+cfos=(0 0.15 0.2)
+cfo_drift_vals=(0)
+speed_vals=(2.5)
 
 # Speed in m/s
 # speed_vals=(0 10 20 30 40)
@@ -33,18 +38,18 @@ shuffle_augment_priors_vals=(False)
 
 block_length_factor_vals=(3)
 
-epochs_vals=(150)
+epochs_vals=(300)
 
 escnn_dropout_vals=(0.0)
 escnn_weight_decay_vals=(0.0)
-learning_rate_vals=(1.0e-3)
+learning_rate_vals=(5.0e-3)
 
 escnn_load_freeze_vals=(
 # 'all'
 # 'first_conv_only'
 # 'first_conv_and_scale_only'
-# 'escnn_two_layers'
- 'none'
+   'escnn_two_layers'
+# 'none'
 )
 
 pretrain_loss_vals=(
@@ -60,7 +65,7 @@ tsyn_fallback_iters_vals=(1)
 bp_iters_vals=(10)   # ekfbp/ekfbps/ekfbpc/ekfibp only: sum-product BP iterations, e.g. (1 3 10 30)
 
 escnn_ekf_alpha_vals=(0.999)
-escnn_ekf_r_scale_vals=(1.0)
+escnn_ekf_r_scale_vals=(0.02)
 escnn_ekf_sigma_q_vals=(0.01)
 
 
@@ -82,32 +87,22 @@ weights_track_mode_vals=(
 #  'ekfbpc'
 #  'ekfi'
 #  'ekfit'
+  'ekfis'
 #  'ekfbp'
 #  'ekfcrc'
-#   'ekfht'
-  'ekfp'
+#  'ekfht'
 #  'ekfhtp'
-#  'ekfbpp'
 #  'sgdbcei'
 #  'sgdsbp'
 #  'sgdht'
-#  'notrack'
+#   'sgdis'
+  'notrack'
 )
 calib_slots_per_group_vals=(1)
 
 load_escnn_weights_snr_max_override_vals=(
-  'null'  
+  'null'
 #  25
-)
-
-# Primary the loaded ESCNN weights were trained with (transferability test). '' = the run's
-# own which_augment (matched). Only matters when load_escnn_weights_tag is set (e.g. 'auto').
-load_escnn_weights_primary_vals=(
-  ''
-#  'AUGMENT_LMMSE'
-#  'AUGMENT_SPHERE'
-#  'AUGMENT_DEEPSIC'
-#  'AUGMENT_DEEPRX'
 )
 
 
@@ -117,20 +112,20 @@ spatial_correlation_vals=('low')
 batch_size_vals=(-1)
 
 which_augment_vals=(
-  'AUGMENT_DEEPRX'
+  'NO_AUGMENT'
 )
 
 channel_model_vals=('C')
 kernel_size_vals=(3)
-run_tdfdcnn_vals=(False)
+scale_input_vals=(True)  # ESCNN element-wise scale. False -> _noSc in the evaluate.py / ekf.py file names, True -> no token
 
-pilot_size_vals=(20000)  # writes pilot_size: only. evaluate.py reads it as its own pilot region and derives data_size from it (unless data_size is set >0 elsewhere in the base config); ekf.py reads this same pilot_size as its whole run-length budget, since every slot there is a pilot. data_size: is deliberately left untouched by this script.
-mcs_vals=(28)
+pilot_size_vals=(40000)  # writes pilot_size: only. evaluate.py reads it as its own pilot region and derives data_size from it (unless data_size is set >0 elsewhere in the base config); ekf.py reads this same pilot_size as its whole run-length budget, since every slot there is a pilot. data_size: is deliberately left untouched by this script.
+mcs_vals=(5)
 override_noise_var_vals=(False)
 
 mod_pilot_vals=(-1)
-n_users_vals=(4)
-n_ants_vals=(8)
+n_users_vals=(1)
+n_ants_vals=(1)
 num_res_vals=(24)
 make_64QAM_16QAM_percentage_vals=(0)
 
@@ -153,9 +148,9 @@ for seed in "${seeds[@]}"; do
             for shuffle_augment_priors in "${shuffle_augment_priors_vals[@]}"; do
               for block_length_factor in "${block_length_factor_vals[@]}"; do
                 for which_aug in "${which_augment_vals[@]}"; do
-                  for run_tdfdcnn in "${run_tdfdcnn_vals[@]}"; do
+                  for scale_input in "${scale_input_vals[@]}"; do
 
-                    [[ "$run_tdfdcnn" == True ]] && tdtag="td1" || tdtag="td0"
+                    [[ "$scale_input" == True ]] && estag="es1" || estag="es0"
                     [[ "$shuffle" == True ]] && shtag="sh1" || shtag="sh0"
                     [[ "$shuffle_augment_priors" == True ]] && saptag="sap1" || saptag="sap0"
                     blftag="blf${block_length_factor}"
@@ -202,6 +197,10 @@ for seed in "${seeds[@]}"; do
                                 ptag="p10k"
                               elif [[ "$pilot_size" -eq 20000 ]]; then
                                 ptag="p20k"
+                              elif [[ "$pilot_size" -eq 40000 ]]; then
+                                ptag="p40k"
+                              elif [[ "$pilot_size" -eq 100000 ]]; then
+                                ptag="p100k"
                               else
                                 ptag="p${pilot_size}"
                               fi
@@ -324,23 +323,9 @@ for seed in "${seeds[@]}"; do
                                                                         for bp_iters in "${bp_iters_vals[@]}"; do
                                                                           bpitag="bpi${bp_iters}"
 
-                                                                        for load_primary in "${load_escnn_weights_primary_vals[@]}"; do
-                                                                          case "$load_primary" in
-                                                                            '')              wptag="wp0" ;;
-                                                                            NO_AUGMENT)      wptag="wpNOAUG" ;;
-                                                                            AUGMENT_LMMSE)   wptag="wpLMMSE" ;;
-                                                                            AUGMENT_SPHERE)  wptag="wpSPH" ;;
-                                                                            AUGMENT_DEEPSIC) wptag="wpDSIC" ;;
-                                                                            AUGMENT_DEEPRX)  wptag="wpDRX" ;;
-                                                                            *)
-                                                                              echo "ERROR: Unknown load_escnn_weights_primary: $load_primary" >&2
-                                                                              exit 1
-                                                                              ;;
-                                                                          esac
-
                                                                         for snr in "${snrs[@]}"; do
 
-                                                                      out_file="${base_name}_cfo${cfo}_cd${cfo_drift//./p}_${speedtag}_clip${clip}_${uf}_${aug}_${ttag}_${sctag}_${ktag}_${ptag}_${mtag}_${utag}_${natag}_${nrtag}_${mptag}_${mixtag}_${ipm_tag}_${bstag}_${etag}_${drtag}_${wdtag}_${lrtag}_${freeze_tag}_${shtag}_${saptag}_${blftag}_${ovtag}_${tdtag}_${nlltag}_${tltag}_${bbtag}_${twtag}_${tftag}_${rstag}_${alphatag}_${sqtag}_${cditag}_${trktag}_${csgtag}_${smxtag}_${bpitag}_${wptag}_s${seed}_snr${snr}.yaml"
+                                                                      out_file="${base_name}_cfo${cfo}_cd${cfo_drift//./p}_${speedtag}_clip${clip}_${uf}_${aug}_${ttag}_${sctag}_${ktag}_${ptag}_${mtag}_${utag}_${natag}_${nrtag}_${mptag}_${mixtag}_${ipm_tag}_${bstag}_${etag}_${drtag}_${wdtag}_${lrtag}_${freeze_tag}_${shtag}_${saptag}_${blftag}_${ovtag}_${estag}_${nlltag}_${tltag}_${bbtag}_${twtag}_${tftag}_${rstag}_${alphatag}_${sqtag}_${cditag}_${trktag}_${csgtag}_${smxtag}_${bpitag}_s${seed}_snr${snr}.yaml"
 
                                                                       sed -e "s/^cur_str:.*/cur_str: $cur_str/" \
                                                                           -e "s/^channel_seed:.*/channel_seed: $seed/" \
@@ -357,7 +342,7 @@ for seed in "${seeds[@]}"; do
                                                                           -e "s/^channel_model:.*/channel_model: '$channel'/" \
                                                                           -e "s/^spatial_correlation:.*/spatial_correlation: '$spatial_corr'/" \
                                                                           -e "s/^kernel_size:.*/kernel_size: $kernel_size/" \
-                                                                          -e "s/^run_tdfdcnn:.*/run_tdfdcnn: $run_tdfdcnn/" \
+                                                                          -e "s/^scale_input:.*/scale_input: $scale_input/" \
                                                                           -e "s/^pilot_size:.*/pilot_size: $pilot_size/" \
                                                                           -e "s/^mcs:.*/mcs: $mcs/" \
                                                                           -e "s/^n_users:.*/n_users: $n_users/" \
@@ -385,15 +370,12 @@ for seed in "${seeds[@]}"; do
                                                                           -e "s/^calib_slots_per_group:.*/calib_slots_per_group: $calib_slots_per_group/" \
                                                                           -e "s/^bp_iters:.*/bp_iters: $bp_iters/" \
                                                                           -e "s/^load_escnn_weights_snr_max_override:.*/load_escnn_weights_snr_max_override: $snr_max_ov/" \
-                                                                          -e "s/^load_escnn_weights_primary:.*/load_escnn_weights_primary: '$load_primary'/" \
                                                                           "$input_file" > "$out_file"
 
                                                                       grep -q "^bp_iters:" "$out_file" || echo "bp_iters: $bp_iters" >> "$out_file"
-                                                                      grep -q "^load_escnn_weights_primary:" "$out_file" || echo "load_escnn_weights_primary: '$load_primary'" >> "$out_file"
                                                                       all_config_files+=("$out_file")
                                                                       ((total_count++))
                                                                         done  # snr
-                                                                        done  # load_primary
                                                                         done  # bp_iters
                                                                         done  # snr_max_ov
                                                                       done  # calib_slots_per_group
@@ -449,6 +431,22 @@ echo "$config_line"
 
 echo "Total configs generated: $total_count"
 
+# ---------------- Print what this batch sweeps over ----------------
+# Every parameter array with more than one value: seeds, snrs, cfos and all *_vals arrays
+# (found automatically, so a newly added *_vals array is included without touching this).
+echo "Sweeping over:"
+n_swept=0
+for name in seeds snrs cfos $(compgen -A variable | grep '_vals$'); do
+  declare -n vals_ref="$name"
+  if (( ${#vals_ref[@]} > 1 )); then
+    echo "  ${name%_vals} (${#vals_ref[@]} values): ${vals_ref[*]}"
+    n_swept=$((n_swept + 1))
+  fi
+  unset -n vals_ref
+done
+(( n_swept == 0 )) && echo "  nothing (one value for every parameter)"
+echo "cur_str: $cur_str"
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------- Archive this generator script + its input config ----------------
@@ -466,15 +464,14 @@ cp "$input_file" "$archive_yaml"
 echo "Archived generator script to $archive_script"
 echo "Archived input config to $archive_yaml"
 
+# ---------------- Keep the last generated config as Scratchpad/last_conf.yaml ----------------
+# On the server; last_conf.bat (run on the Windows PC) copies it to C:\Projects\Scratchpad.
+last_conf="$script_dir/../../Scratchpad/last_conf.yaml"
+if (( total_count > 0 )) && cp "${all_config_files[-1]}" "$last_conf"; then
+  echo "Copied last config (${all_config_files[-1]}) to $(realpath "$last_conf")"
+else
+  echo "WARNING: last_conf.yaml was not updated" >&2
+fi
+
 # ---------------- Auto-update run_escnn_batch.bash ----------------
 "$script_dir/../replace_config_line.bash" "$config_line"
-
-
-
-
-
-
-
-
-
-

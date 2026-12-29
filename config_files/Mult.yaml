@@ -13,15 +13,15 @@ cfo: 0
 cfo_drift: 0 # 0.75
 clip_percentage_in_tx: 100
 iqmm_gain: 0 # in dB
-iqmm_phase: 0 # in radians (5 deg = 0.0872665)
+iqmm_phase: 0 # in degrees
 epochs: 150
-iterations: 1
+iterations: 3
 pilot_size: 20000
 batch_size: -1
 shuffle: False
 shuffle_augment_priors: False
 shuffle_augment_seed: 15  # Seed for shuffle_augment_priors (-1 = random each run)
-escnn_use_primary_val_only: True  # If True, ESCNN trains only on primary detector's validation portion
+escnn_use_primary_val_only: False  # If True, ESCNN trains only on primary detector's validation portion
 learning_rate: 5.0e-3
 kernel_size: 3
 stag_re_kernel_size: 3
@@ -30,16 +30,14 @@ ber_on_one_user: -1
 sphere_radius: 200
 save_loss_plot_snr: [20, 29]
 use_film: False
-scale_input: True
-complex_scale: False  # ESCNN only, needs scale_input: True. The element-wise scale on the rx samples is one complex weight per antenna and RE (gain + rotation) instead of separate real gains on I and Q. Same number of parameters. Prior channels keep the real scale. Adds _cSc to the file names
+scale_input: False
+complex_scale: True
 escnn_dropout: 0.0
 escnn_weight_decay: 0.0
 override_noise_var: False
 make_64QAM_16QAM_percentage: 0
 increase_prime_modulation: False
 sphere_64qam_mode: '1245'  # Which 4 bits the sphere decoder handles: '0235', '0134', or '1245'
-sphere_full_64qam: False  # 64QAM only. False: increase_prime_modulation=0 -> CBSD (RBSD + classical max-log completion of the 2 dropped bits, detectors/sphere/cbsd.py), =1 -> RBSD. True: increase_prime_modulation=0 -> full 64QAM sphere (old behavior)
-sphere_fast: False  # CBSD only (64QAM, increase_prime_modulation=0). True: reduced RBSD search - Babai-seeded radius (sphere_radius ignored), 1 attempt, <=4 cands/level, <=256 leaves, missing counter-hypothesis -> clipped LLR (+-8) instead of brute force. Faster, worse performance
 
 use_data_as_pilots: False
 plot_only_last_iteration: False
@@ -70,7 +68,7 @@ run_sphere: False
 run_tdcnn: False
 run_tdfdcnn: False
 run_jointllr: False
-which_augment: 'AUGMENT_LMMSE'  # also 'ONLY_DEEPSIC' (evaluate.py + ekf.py): no ESCNN at all, DeepSIC + LMMSE reference, LDPC-coded like ESCNN (BER/BLER/MI). evaluate.py: trains DeepSIC, save_escnn_weights saves a DeepSIC-only checkpoint (DSONLY). ekf.py: DeepSIC tracked with ESCNN's EKF and escnn_ekf_* settings (weights_track_mode 'ekfit', or 'ekfis' = causal: scored before the update), with AURA's EKF and its default settings ('aura', causal) or frozen ('notrack'), loaded from a DSONLY or else an aDEEPSIC checkpoint
+which_augment: 'AUGMENT_LMMSE'
 override_augment_with_lmmse: False
 
 mhsa_no_probs: True
@@ -79,13 +77,11 @@ deeprx_override: True
 
 run_e2e: False
 iters_e2e: 1
-no_probs: False
+no_probs: True
 no_samples: False  # ESCNN-only: feed only LLRs (no rx samples). Mutually exclusive with no_probs.
-esllrsy: False  # reviewer ablation #11: element-wise scale + one 1x1 linear layer instead of the ESCNN network
-esllrs: False  # reviewer ablation #11: element-wise scale over the user's own primary LLRs only. Mutually exclusive with esllrsy
 calc_mi: True
-calc_ece: False  # mcs>-1 only: ECE (15 equal-width bins, Guo 2017) of the LDPC-input LLRs, written to *_ece.csv
-mi_estimator: 'histogram' # gmi, histogram
+calc_ece: False
+mi_estimator: 'gmi' # gmi, histogram
 llr_nll_mode: 'none'  # 'none' (show BER on plot), 'consistent' (NLL with σ²=2μ), 'fitted' (NLL with free σ²), 'both'
 pretrain_loss: 'bce'  # 'bce' (BCEWithLogitsLoss) | 'gfmi' (blind EXIT-MI loss, no transmitted bits used)
 beta_balance: 0  # marginal-entropy balance weight: loss -= beta*H_b(q_bar). Used by gfmi/tent/tsyn. 0=disabled
@@ -96,14 +92,13 @@ encode_pilots: True  # CRC+LDPC-encode the pilot region (slot-wise, same layout 
 save_llrs: False  # Save all LLRs per SNR point to HDF5 (float16 + gzip)
 separate_pilots: True
 chanestmode: 'dmrs'  # 'legacy': dedicated whole-block genie pilot region (today's CE, unchanged). 'dmrs': embedded in-slot DMRS CE matching ekf.py's own scheme (see coding/dmrs_pilots.py) - LMMSE/ESCNN/Sphere only, JointLLR unaffected
-mici_k: 1  # MICI (detectors/mici, windowed MMSE ICI suppression, Cai & Giannakis 2003): number of subcarriers K combined per detected symbol. 1 = regular per-RE LMMSE. >1 (odd, e.g. 3 or 7) = MICI replaces LMMSE, with genie cfo and thermal-only noise_var (no genie ICI term). chanestmode='dmrs' only
 
 # ESCNN train/test transfer (run 1 trains+saves under one config; run 2 loads+tests under another)
-save_escnn_weights: True  # Save trained ESCNN weights to Scratchpad/<params>_<tag>.pt (no date/time, same params as the CSV filename)
-load_escnn_weights_tag: '' 
+save_escnn_weights: False  # Save trained ESCNN weights to Scratchpad/<params>_<tag>.pt (no date/time, same params as the CSV filename)
+load_escnn_weights_tag: 'auto' 
 load_escnn_weights_snr_override: null
 load_escnn_weights_snr_max_override: null
-escnn_load_freeze: 'none'  # 'none', 'scale', 'last_conv', 'scale_only', 'last_conv_only', 'first_conv_only', 'first_conv_and_scale_only', 'all', 'second_conv', 'escnn_two_layers' (2-layer ESCNN in training, inference and tracking: fc2 always skipped)
+escnn_load_freeze: 'none'  # 'none', 'scale', 'last_conv', 'scale_only', 'last_conv_only', 'first_conv_only', 'first_conv_and_scale_only', 'all'
 
 # ESCNN EKF tracking (ekf.py only): unsupervised, syndrome-driven test-time adaptation of
 # whichever params escnn_load_freeze leaves unfrozen - requires load_escnn_weights_tag to be
@@ -130,7 +125,7 @@ seed: 0 # run seed
 cfo_and_iqmm_in_rx: True
 
 early_stopping_patience: 10
-log_train_every_epochs: 0
+log_train_every_epochs: 50
 log_sphere_every_symbols: 5000
 
 

@@ -11,7 +11,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from python_code import DEVICE, conf
 from python_code.channel.modulator import BPSKModulator
-from python_code.coding.ekf_tracker import EkfParamTracker
+from python_code.coding.ekf_tracker import EkfParamTracker, SYNDROME_R_SCALE
 from python_code.coding.mcs_table import get_mcs
 from python_code.detectors.escnn.escnn_detector import ESCNNDetector
 from python_code.detectors.trainer import Trainer
@@ -730,7 +730,8 @@ class ESCNNTrainer(Trainer):
                                 print(f"[gate] user={user} it={i} slot={s + 1}/{num_slots} "
                                       f"update skipped ({bp_gate} gate){bp_diag or gate_txt}", flush=True)
                             continue
-                        stats = tracker.update(measurement_fn, reference_fn=reference_fn)
+                        stats = tracker.update(measurement_fn, reference_fn=reference_fn,
+                                               r_scale=SYNDROME_R_SCALE)
                         if log_stats and not stats.get('skipped', True):
                             cos_txt = (f" cos_true={stats['cos_ref']:.3f}"
                                        if stats.get('cos_ref') is not None else "")
@@ -1055,7 +1056,10 @@ class ESCNNTrainer(Trainer):
                                 print(f"[gate] user={user} it={i} calib slot={s + 1}/{num_slots} "
                                       f"update skipped ({bp_gate} gate){diag_txt}{sfx}", flush=True)
                             continue
-                    stats = tracker.update(measurement_fn, reference_fn=reference_fn)
+                    # escnn_ekf_r_scale is for labels only (genie / CRC / pilots). The label-free syndrome
+                    # steps (5, 50 - e.g. ekfht's CRC-fail slots) always use SYNDROME_R_SCALE.
+                    stats = tracker.update(measurement_fn, reference_fn=reference_fn,
+                                           r_scale=SYNDROME_R_SCALE if slot_step in (5, 50) else None)
                     if log_stats and not stats.get('skipped', True):
                         # Prefix stays "[ekfi]" (plot_drift_log.py's DTHETA_RE); step appended for R1..R5.
                         cos_txt = (f" cos_true={stats['cos_ref']:.3f}"

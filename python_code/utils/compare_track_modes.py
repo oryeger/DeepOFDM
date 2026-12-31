@@ -60,7 +60,7 @@ AUG_REF = {"aDEEPSIC": ("deepsic", "DeepSIC"), "aDEEPRX": ("deeprx", "DeepRx"), 
 # Fixed palette slot per mode, so a mode looks the same in every figure regardless of --modes order.
 # Modes not listed get a stable crc32-based slot (bumped to the next free slot only if it clashes
 # with another mode in the same figure) - add them here to pin them permanently.
-MODE_SLOT = {"ekfcrc": 0, "ekfbp": 1, "ekfh": 2, "ekfht": 3, "ekfi": 4, "sgdsbp": 5, "ekf": 6, "sgd": 7,
+MODE_SLOT = {"ekfcrc": 0, "ekfbp": 1, "ekfh": 2, "ekfht": 3, "ekfi": 4, "sgdsbp": 5, "ekf": 6, "sgd": 7, "ekfrb": 10,
              # freeze scopes (frz=<code>, see evaluate.py's freeze_codes) - pinned so a scope keeps its
              # color in every figure; n/sc/fc2 (the usual trio) on blue/green/violet, well apart
              "frz=n": 0, "frz=sc": 5, "frz=fc2": 6, "frz=fc1": 2, "frz=fc3": 3, "frz=f": 4,

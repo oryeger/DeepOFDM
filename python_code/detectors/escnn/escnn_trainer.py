@@ -3,6 +3,7 @@ import math
 from datetime import datetime
 from typing import List
 
+import numpy as np
 import torch
 from torch import nn
 from torch.func import functional_call
@@ -755,7 +756,7 @@ class ESCNNTrainer(Trainer):
                                        crc_check_fn=None, bp_gate: str = 'none', fail_step: int = None,
                                        fail_log_suffix: str = "", tx_diag: torch.Tensor = None,
                                        do_predict: bool = True, real_bit_idx=None,
-                                      synd_monitor: bool = False):
+                                      synd_monitor: bool = False, bit_mask: torch.Tensor = None):
         """Supervised counterpart of ekf_predict_update (ekf.py's weights_track_mode='ekfi'): the
         same EkfParamTracker predict/update, but the measurement is the known transmitted bits of a
         separate calibration region instead of the soft syndrome - the single-step CM-EKF of
@@ -814,6 +815,10 @@ class ESCNNTrainer(Trainer):
         its BCE via _online_training's real_bit_idx). Label steps only (ekfi_step 0/1, no
         fail_step); None = every channel.
 
+        bit_mask (optional, bool, same layout as tx; ekf.py's 'ekfrb'): on a label slot (step R0) only the bits
+        where it is True get a measurement row; a slot with every bit True is the plain label update. The
+        slots/users to skip are still update_mask's. The log diagnostics keep all the bits.
+
         Diagnostics when log_train_every_epochs > 0: cos_true per update - cosine between the applied
         step and the step R0's measurement (true-bit agreement over every bit of the same calib
         slot) would take from the same prior, i.e. the same reference ekf's own cos_true uses; and,
@@ -841,6 +846,8 @@ class ESCNNTrainer(Trainer):
             real_bit_idx = torch.as_tensor(list(real_bit_idx), dtype=torch.long, device=DEVICE)
             if real_bit_idx.numel() == num_bits:
                 real_bit_idx = None   # every channel selected - same as no restriction
+        if bit_mask is not None and (step != 0 or fail_step is not None or real_bit_idx is not None):
+            raise ValueError("bit_mask is only supported for the label step R0 without fail_step / real_bit_idx.")
         setup_steps = {step} if fail_step is None else {step, fail_step}   # steps whose setup must exist
         helper, tx_keep, punc_in_clean, bp_punc_edge = None, None, None, None
         if max(setup_steps) >= 2:
@@ -916,6 +923,12 @@ class ESCNNTrainer(Trainer):
                                   f"update skipped (masked){log_suffix}", flush=True)
                         continue
 
+                    # ekfrb: the rows (bits) this slot measures; None = all of them
+                    keep = None
+                    if bit_mask is not None:
+                        keep = bit_mask[:, user, :].reshape(-1, num_bits, num_res)[sl].reshape(-1).to(DEVICE)
+                        keep = None if bool(keep.all()) else keep.nonzero().squeeze(-1)
+
                     # DEBUG-LADDER R3/R4: punctured values from the TRUE codeword (constant in theta)
                     # DEBUG-LADDER RBP: detached BP on the network's own LLRs (prior weights), giving
                     # per-edge punctured values tanh(L_{v->m}/2), constant w.r.t. theta.
@@ -957,7 +970,7 @@ class ESCNNTrainer(Trainer):
                             nondead = p_true[0].abs() > 0.5   # resolved checks: p = +1; dead: 0
 
                     def measurement_fn(param_dict, _net=net, _rx=rx_slot, _sign=sign_slot,
-                                       _tp=t_punc_true, _nd=nondead, _tpe=bp_tpe, _st=slot_step):
+                                       _tp=t_punc_true, _nd=nondead, _tpe=bp_tpe, _st=slot_step, _keep=keep):
                         step = _st   # this slot's step (ekfht: labels on CRC-pass slots, fail_step otherwise)
                         _, llrs = functional_call(_net, param_dict, (_rx,))
                         if real_bit_idx is not None:                          # ekfp: labeled channels only
@@ -965,7 +978,8 @@ class ESCNNTrainer(Trainer):
                         L = llrs.squeeze(-1).reshape(-1)               # L > 0 <=> bit 1
                         sgn = _sign.reshape(-1)
                         if step == 0:                                    # R0
-                            return sgn * torch.tanh(0.5 * L)
+                            h = sgn * torch.tanh(0.5 * L)
+                            return h if _keep is None else h[_keep]      # ekfrb: reliable bits only
                         L = L.clamp(-llr_clamp, llr_clamp)
                         if step == 1:                                    # R1
                             return sgn * torch.tanh(0.5 * L)
@@ -1070,7 +1084,9 @@ class ESCNNTrainer(Trainer):
                         print(f"[ekfi] user={user} it={i} calib slot={s + 1}/{num_slots} "
                               f"bits={stats['num_checks']} frac_correct={stats['mean_hard_sat']:.3f} "
                               f"mean_agree={stats['mean_p']:.3f} dtheta_rms={stats['dtheta_rms']:.3e}"
-                              f"{cos_txt}{diag_txt}" + (f" step=R{slot_label}" if slot_step else "") + sfx,
+                              f"{cos_txt}{diag_txt}" + (f" step=R{slot_label}" if slot_step else "")
+                              + ("" if keep is None else
+                                 f" rb_wrong={int((sign_slot != sign_dslot).reshape(-1)[keep].sum())}") + sfx,
                               flush=True)
                         print(_ekfdbg_line(stats, f"user={user} it={i} calib slot={s + 1}/{num_slots}"), flush=True)
 
@@ -1128,6 +1144,38 @@ class ESCNNTrainer(Trainer):
               f"dth_syn={ns.item() / sqd:.3e} dth_label={nl.item() / sqd:.3e} "
               f"ber_prior={ber(theta_prior):.4f} ber_syn={ber(theta_prior + d_syn):.4f} ber_label={ber(tracker.theta):.4f}",
               flush=True)
+
+    @staticmethod
+    def out_llr_stats_log(llr_in, llr_out, tx_bits, crc_ok: bool, prefix: str, num_res: int = None):
+        """Passive log (ekfis/ekfit/ekfrb, log_train_every_epochs > 0): one '[llrout]' line per scored codeword on
+        the Sionna LDPC decoder's OUTPUT LLRs of the transmitted coded bits (LDPC5GCodec.decode_soft on the same LLRs
+        that were scored), split by whether their sign is right. Nothing here touches the weights or the scoring.
+        llr_in / llr_out / tx_bits: (n,) ESCNN's LLRs, the output LLRs (L > 0 <=> bit 1) and the true bits of one codeword.
+        in_*: signs of ESCNN's own LLRs, out_*: signs of the output LLRs, fixed / broken: signs the decoder
+        turned right / wrong. right|L| / wrong|L| = min/max/median/std of |output LLR|.
+        thr T:right/wrong = how many output LLRs with |L| > T have the right / wrong sign.
+        inw T:n/k = of those right ones, n had the wrong sign in ESCNN's LLRs and k more were right but unsure (|L| < 2).
+        chan T:a-b-.. = output LLRs with |L| > T per bit of the QAM symbol (needs num_res)."""
+        l_in, l_out = np.asarray(llr_in).reshape(-1), np.asarray(llr_out).reshape(-1)
+        bits = np.asarray(tx_bits).reshape(-1) > 0.5
+        ok_in, ok_out, mag = (l_in > 0) == bits, (l_out > 0) == bits, np.abs(l_out)
+
+        def st(m):
+            v = mag[m]
+            return f"{v.min():.2f}/{v.max():.2f}/{np.median(v):.2f}/{v.std():.2f}" if v.size else "nan/nan/nan/nan"
+
+        Ts = (1, 2, 3, 4, 5, 10, 20, 30)
+        thr = " ".join(f"{T}:{int((ok_out & (mag > T)).sum())}/{int((~ok_out & (mag > T)).sum())}" for T in Ts)
+        uns = ok_in & (np.abs(l_in) < 2)
+        inw = " ".join(f"{T}:{int((ok_out & ~ok_in & (mag > T)).sum())}/{int((ok_out & uns & (mag > T)).sum())}" for T in Ts)
+        chan = "" if num_res is None else " chan " + " ".join(   # stream order: symbol, bit of the symbol, RE
+            f"{T}:" + "-".join(str(int(c)) for c in (mag > T).reshape(-1, int(get_mcs(conf.mcs)[0]), num_res).sum(axis=(0, 2)))
+            for T in (2, 5))
+        print(f"[llrout] {prefix} crc={'OK' if crc_ok else 'FAIL'} n={bits.size} "
+              f"in_right={int(ok_in.sum())} in_wrong={int((~ok_in).sum())} "
+              f"out_right={int(ok_out.sum())} out_wrong={int((~ok_out).sum())} "
+              f"fixed={int((~ok_in & ok_out).sum())} broken={int((ok_in & ~ok_out).sum())} "
+              f"right|L|={st(ok_out)} wrong|L|={st(~ok_out)} thr {thr} inw {inw}{chan}", flush=True)
 
     _LADDER_BP_ITERS = 10   # DEBUG-LADDER RBP: default sum-product iterations (config: bp_iters)
 

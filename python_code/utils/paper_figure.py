@@ -66,7 +66,7 @@ def main():
     for c in configs:
         by_mode[ctm.mode_of(c) or "?"].add(c)
     # everything except the tracking-mode family (and per-seed weight hashes) must agree
-    strip = re.compile(r"_(t|trk|csg|lr|ep|bs|loss|tw|po|bpi|r|w)=[^_]+")
+    strip = re.compile(r"_(t|trk|csg|lr|ep|bs|loss|tw|po|bpi|rbt|r|w)=[^_]+")
     bases = {strip.sub("", c) for c in configs}
     if len(bases) != 1:
         raise SystemExit("Several underlying configurations match - narrow with --filter:\n  " + "\n  ".join(sorted(bases)))

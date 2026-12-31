@@ -67,6 +67,8 @@ bp_iters_vals=(10)   # ekfbp/ekfbps/ekfbpc/ekfibp only: sum-product BP iteration
 escnn_ekf_alpha_vals=(0.999)
 escnn_ekf_r_scale_vals=(0.02)
 escnn_ekf_sigma_q_vals=(0.01)
+escnn_ekf_lmmse_crc_vals=(True)   # ekfcrc/ekfrb/ekfht/ekfhtp/sgdht only: True = labels also from LMMSE's CRC, False = ESCNN's CRC only (pilotless), e.g. (True False)
+escnn_ekf_rb_thr_vals=(5)   # ekfrb only: |LDPC output LLR| above which a bit is used as a label
 
 
 channel_drift_base_index_vals=(0)
@@ -90,6 +92,7 @@ weights_track_mode_vals=(
   'ekfis'
 #  'ekfbp'
 #  'ekfcrc'
+#  'ekfrb'
 #  'ekfht'
 #  'ekfhtp'
 #  'sgdbcei'
@@ -323,9 +326,13 @@ for seed in "${seeds[@]}"; do
                                                                         for bp_iters in "${bp_iters_vals[@]}"; do
                                                                           bpitag="bpi${bp_iters}"
 
+                                                                        for escnn_ekf_lmmse_crc in "${escnn_ekf_lmmse_crc_vals[@]}"; do
+                                                                        for escnn_ekf_rb_thr in "${escnn_ekf_rb_thr_vals[@]}"; do
+                                                                          rbtag="lc${escnn_ekf_lmmse_crc:0:1}_rbt${escnn_ekf_rb_thr//./p}"
+
                                                                         for snr in "${snrs[@]}"; do
 
-                                                                      out_file="${base_name}_cfo${cfo}_cd${cfo_drift//./p}_${speedtag}_clip${clip}_${uf}_${aug}_${ttag}_${sctag}_${ktag}_${ptag}_${mtag}_${utag}_${natag}_${nrtag}_${mptag}_${mixtag}_${ipm_tag}_${bstag}_${etag}_${drtag}_${wdtag}_${lrtag}_${freeze_tag}_${shtag}_${saptag}_${blftag}_${ovtag}_${estag}_${nlltag}_${tltag}_${bbtag}_${twtag}_${tftag}_${rstag}_${alphatag}_${sqtag}_${cditag}_${trktag}_${csgtag}_${smxtag}_${bpitag}_s${seed}_snr${snr}.yaml"
+                                                                      out_file="${base_name}_cfo${cfo}_cd${cfo_drift//./p}_${speedtag}_clip${clip}_${uf}_${aug}_${ttag}_${sctag}_${ktag}_${ptag}_${mtag}_${utag}_${natag}_${nrtag}_${mptag}_${mixtag}_${ipm_tag}_${bstag}_${etag}_${drtag}_${wdtag}_${lrtag}_${freeze_tag}_${shtag}_${saptag}_${blftag}_${ovtag}_${estag}_${nlltag}_${tltag}_${bbtag}_${twtag}_${tftag}_${rstag}_${alphatag}_${sqtag}_${cditag}_${trktag}_${csgtag}_${smxtag}_${bpitag}_${rbtag}_s${seed}_snr${snr}.yaml"
 
                                                                       sed -e "s/^cur_str:.*/cur_str: $cur_str/" \
                                                                           -e "s/^channel_seed:.*/channel_seed: $seed/" \
@@ -369,13 +376,19 @@ for seed in "${seeds[@]}"; do
                                                                           -e "s/^weights_track_mode:.*/weights_track_mode: '$weights_track_mode'/" \
                                                                           -e "s/^calib_slots_per_group:.*/calib_slots_per_group: $calib_slots_per_group/" \
                                                                           -e "s/^bp_iters:.*/bp_iters: $bp_iters/" \
+                                                                          -e "s/^escnn_ekf_lmmse_crc:.*/escnn_ekf_lmmse_crc: $escnn_ekf_lmmse_crc/" \
+                                                                          -e "s/^escnn_ekf_rb_thr:.*/escnn_ekf_rb_thr: $escnn_ekf_rb_thr/" \
                                                                           -e "s/^load_escnn_weights_snr_max_override:.*/load_escnn_weights_snr_max_override: $snr_max_ov/" \
                                                                           "$input_file" > "$out_file"
 
                                                                       grep -q "^bp_iters:" "$out_file" || echo "bp_iters: $bp_iters" >> "$out_file"
+                                                                      grep -q "^escnn_ekf_lmmse_crc:" "$out_file" || echo "escnn_ekf_lmmse_crc: $escnn_ekf_lmmse_crc" >> "$out_file"
+                                                                      grep -q "^escnn_ekf_rb_thr:" "$out_file" || echo "escnn_ekf_rb_thr: $escnn_ekf_rb_thr" >> "$out_file"
                                                                       all_config_files+=("$out_file")
                                                                       ((total_count++))
                                                                         done  # snr
+                                                                        done  # escnn_ekf_rb_thr
+                                                                        done  # escnn_ekf_lmmse_crc
                                                                         done  # bp_iters
                                                                         done  # snr_max_ov
                                                                       done  # calib_slots_per_group

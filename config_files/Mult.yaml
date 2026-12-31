@@ -111,6 +111,8 @@ escnn_ekf_sigma_p0: 0.1  # Initial state std: P_0|0 = sigma_p0^2 * I (confidence
 escnn_ekf_sigma_q: 0.01  # Process noise std: Q = sigma_q^2 * I (how fast tracked params may drift per slot, applied once per slot - lower this if that adds up to too much per-block drift)
 escnn_ekf_r_floor: 0.4  # Measurement noise R = escnn_ekf_r_scale * diag(max(1-h^2, escnn_ekf_r_floor)) per measurement row (h = soft check / bit agreement in [-1,1]) - the CM-EKF / BONG-LIN conditional-moments covariance, so a label update is a natural-gradient step on the BCE. This floor guards against R -> 0 for confident outputs (0.4 = Gusakov et al.'s 0.1 clip on p(1-p), since 1-h^2 = 4p(1-p) for a bit)
 escnn_ekf_r_scale: 1.0  # Multiplier kappa on R (1.0 = pure CM-EKF; > 1 = more conservative updates, < 1 = more aggressive)
+escnn_ekf_rb_thr: 5.0  # weights_track_mode 'ekfrb' only: where no CRC passes, coded bits whose LDPC output |LLR| exceeds this are used as labels
+escnn_ekf_lmmse_crc: True  # ekfcrc/ekfrb/ekfht/ekfhtp/sgdht: False = labels only from ESCNN's own CRC-passing decodes, never LMMSE's (pilotless)
 escnn_ekf_jacobian_chunk_size: 16  # jacrev batches this many syndrome-check rows through the backward pass at once; lower if update() runs out of (GPU) memory, raise for speed if it doesn't
 debug_zero_llr_res: []
 slots_per_group: -1  # Data slots per Kalman epoch/channel realization.

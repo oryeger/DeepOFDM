@@ -39,6 +39,8 @@ class LDPC5GCodec:
         self.n = n
         self.encoder = LDPC5GEncoder(k, n)
         self.decoder = LDPC5GDecoder(self.encoder, num_iter=num_iter, hard_out=hard_out)
+        self._num_iter = num_iter
+        self._soft_decoder = None   # built on the first decode_soft() call
 
     def encode(self, bits: np.ndarray) -> np.ndarray:
         """
@@ -57,3 +59,15 @@ class LDPC5GCodec:
         llr_tf = tf.convert_to_tensor(llr, dtype=tf.float32)
         decoded_bits = self.decoder(llr_tf)
         return decoded_bits.numpy()
+
+    def decode_soft(self, llr: np.ndarray) -> np.ndarray:
+        """
+        Output LLRs of the same Sionna decoder (same code and number of iterations as decode()), for all n
+        transmitted coded bits instead of the hard information bits.
+        llr: shape [batch_size, n], dtype=float (log-likelihood ratios, L > 0 <=> bit 1)
+        Returns output LLRs: shape [batch_size, n], same sign convention
+        """
+        if self._soft_decoder is None:
+            self._soft_decoder = LDPC5GDecoder(self.encoder, num_iter=self._num_iter, hard_out=False,
+                                               return_infobits=False)
+        return self._soft_decoder(tf.convert_to_tensor(llr, dtype=tf.float32)).numpy()

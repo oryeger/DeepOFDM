@@ -1429,7 +1429,8 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
             escnn_trainer.ekf_predict_update_supervised(rx_real_t, torch.from_numpy(tx_bits.astype(np.float32)),
                                                          num_bits_pilot, n_users, conf.iterations, probs_for_aug,
                                                          payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB,
-                                                         ekfi_step=0, log_suffix=" src=TRUE")
+                                                         ekfi_step=0, log_suffix=" src=TRUE",
+                                                         synd_monitor=True)
         elif weights_track_mode == 'sgdbceit':
             # SGD counterpart of ekfit: BCE on this group's own scored slots' true bits, before scoring
             # (no val split - see escnn_trainer._train_model's _no_val_split).
@@ -1557,7 +1558,8 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
         escnn_trainer.ekf_predict_update_supervised(rx_real_t, torch.from_numpy(tx_bits.astype(np.float32)),
                                                      num_bits_pilot, n_users, conf.iterations, probs_for_aug,
                                                      payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB,
-                                                     ekfi_step=0, log_suffix=" src=TRUE", do_predict=False)
+                                                     ekfi_step=0, log_suffix=" src=TRUE", do_predict=False,
+                                                     synd_monitor=True)
 
     if weights_track_mode == 'sgdis':
         # SGD counterpart of ekfis: sgdbceit's BCE on the true bits, but after this group was scored above

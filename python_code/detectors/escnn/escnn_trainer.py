@@ -11,7 +11,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from python_code import DEVICE, conf
 from python_code.channel.modulator import BPSKModulator
-from python_code.coding.ekf_tracker import EkfParamTracker, SYNDROME_R_SCALE
+from python_code.coding.ekf_tracker import EkfParamTracker
 from python_code.coding.mcs_table import get_mcs
 from python_code.detectors.escnn.escnn_detector import ESCNNDetector
 from python_code.detectors.trainer import Trainer
@@ -730,8 +730,7 @@ class ESCNNTrainer(Trainer):
                                 print(f"[gate] user={user} it={i} slot={s + 1}/{num_slots} "
                                       f"update skipped ({bp_gate} gate){bp_diag or gate_txt}", flush=True)
                             continue
-                        stats = tracker.update(measurement_fn, reference_fn=reference_fn,
-                                               r_scale=SYNDROME_R_SCALE)
+                        stats = tracker.update(measurement_fn, reference_fn=reference_fn)
                         if log_stats and not stats.get('skipped', True):
                             cos_txt = (f" cos_true={stats['cos_ref']:.3f}"
                                        if stats.get('cos_ref') is not None else "")
@@ -755,7 +754,8 @@ class ESCNNTrainer(Trainer):
                                        ekfi_step: int = 0, update_mask=None, log_suffix: str = "",
                                        crc_check_fn=None, bp_gate: str = 'none', fail_step: int = None,
                                        fail_log_suffix: str = "", tx_diag: torch.Tensor = None,
-                                       do_predict: bool = True, real_bit_idx=None):
+                                       do_predict: bool = True, real_bit_idx=None,
+                                      synd_monitor: bool = False):
         """Supervised counterpart of ekf_predict_update (ekf.py's weights_track_mode='ekfi'): the
         same EkfParamTracker predict/update, but the measurement is the known transmitted bits of a
         separate calibration region instead of the soft syndrome - the single-step CM-EKF of
@@ -1056,10 +1056,13 @@ class ESCNNTrainer(Trainer):
                                 print(f"[gate] user={user} it={i} calib slot={s + 1}/{num_slots} "
                                       f"update skipped ({bp_gate} gate){diag_txt}{sfx}", flush=True)
                             continue
-                    # escnn_ekf_r_scale is for labels only (genie / CRC / pilots). The label-free syndrome
-                    # steps (5, 50 - e.g. ekfht's CRC-fail slots) always use SYNDROME_R_SCALE.
-                    stats = tracker.update(measurement_fn, reference_fn=reference_fn,
-                                           r_scale=SYNDROME_R_SCALE if slot_step in (5, 50) else None)
+                    mon = (self._synd_monitor_step(tracker, net, rx_slot, payload_symbols_per_slot, num_bits)
+                           if (synd_monitor and log_stats and slot_step == 0 and real_bit_idx is None) else None)
+                    theta_prior = tracker.theta.clone() if mon is not None else None
+                    stats = tracker.update(measurement_fn, reference_fn=reference_fn)
+                    if mon is not None:
+                        self._synd_monitor_log(mon, tracker, net, rx_slot, sign_dslot, theta_prior,
+                                               f"user={user} it={i} slot={s + 1}/{num_slots}")
                     if log_stats and not stats.get('skipped', True):
                         # Prefix stays "[ekfi]" (plot_drift_log.py's DTHETA_RE); step appended for R1..R5.
                         cos_txt = (f" cos_true={stats['cos_ref']:.3f}"
@@ -1075,6 +1078,56 @@ class ESCNNTrainer(Trainer):
                     output, _ = net(rx_prob)
                     next_probs_vec[:, user * num_bits:(user + 1) * num_bits, :, :] = output
             probs_vec = next_probs_vec
+
+    def _synd_monitor_step(self, tracker, net, rx_slot: torch.Tensor, payload_symbols_per_slot: int, num_bits: int):
+        """Passive syndrome monitor (always on in the genie modes ekfis/ekfit when log_train_every_epochs > 0): the Kalman step
+        ekfbp WOULD take on this slot - its BP syndrome measurement (all check rows, bp_iters), same prior
+        (theta, P) and same r_scale as the label update - computed but never applied.
+        Returns (dtheta, p_hat), or None when there is no syndrome to measure (uncoded run, or a network
+        padded to more bit channels than the data's qm)."""
+        helper = self._get_syndrome_helper(tag='ekf', payload_symbols_per_slot=payload_symbols_per_slot)
+        if helper is None or num_bits != getattr(self, '_synd_qm', num_bits):
+            return None
+        helper._to(DEVICE)
+        _is_p = torch.zeros(helper.n_ldpc, dtype=torch.bool, device=helper.edge_bit_all.device)
+        _is_p[helper.punctured_idx] = True
+        bp_punc_edge = _is_p[helper.edge_bit_all]
+        with torch.no_grad():
+            _, _llr = functional_call(net, tracker._split(tracker.theta), (rx_slot,))
+            _v2c, _ = self._ladder_bp(helper, _llr.squeeze(-1).reshape(-1)[:helper.n])
+            tpe = torch.tanh(_v2c.clamp(-30.0, 30.0) / 2.0)
+
+        def synd_fn(param_dict):
+            _, llrs = functional_call(net, param_dict, (rx_slot,))
+            stream = llrs.squeeze(-1).reshape(-1)[:helper.n].reshape(1, -1)
+            t_col = torch.tanh(helper.map_to_mother(stream).clamp(-30.0, 30.0) / 2.0)
+            te = torch.where(bp_punc_edge, tpe, t_col[0, helper.edge_bit_all])
+            return self._ladder_row_products(te, helper.edge_check_all, helper.num_checks)
+
+        step = tracker._step(synd_fn)
+        return None if step is None else (step[0].detach(), step[4].detach())
+
+    @torch.no_grad()
+    def _synd_monitor_log(self, mon, tracker, net, rx_slot, sign_slot, theta_prior, prefix: str):
+        """One '[synd]' line per slot: the never-applied syndrome step against the label step just applied.
+        mean_p / hard_sat: the syndrome at the prior weights. cos: angle between the two steps.
+        gain: length of the syndrome step along the label step, as a fraction of it (1 = all of it).
+        ber_*: this slot's BER at the prior weights, after the syndrome step alone, after the label step."""
+        d_syn, p_hat = mon
+        d_lab = tracker.theta - theta_prior
+        nl, ns = d_lab.norm(), d_syn.norm()
+        dot = torch.dot(d_syn, d_lab)
+
+        def ber(theta):
+            _, llr = functional_call(net, tracker._split(theta), (rx_slot,))
+            return ((llr.squeeze(-1).reshape(-1) > 0) != (sign_slot.reshape(-1) > 0)).float().mean().item()
+
+        sqd = tracker.d ** 0.5
+        print(f"[synd] {prefix} mean_p={p_hat.mean().item():.4f} hard_sat={(p_hat > 0).float().mean().item():.4f} "
+              f"cos={(dot / (nl * ns).clamp(min=1e-30)).item():.4f} gain={(dot / (nl * nl).clamp(min=1e-30)).item():.4f} "
+              f"dth_syn={ns.item() / sqd:.3e} dth_label={nl.item() / sqd:.3e} "
+              f"ber_prior={ber(theta_prior):.4f} ber_syn={ber(theta_prior + d_syn):.4f} ber_label={ber(tracker.theta):.4f}",
+              flush=True)
 
     _LADDER_BP_ITERS = 10   # DEBUG-LADDER RBP: default sum-product iterations (config: bp_iters)
 

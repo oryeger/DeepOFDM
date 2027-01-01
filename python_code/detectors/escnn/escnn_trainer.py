@@ -1550,6 +1550,7 @@ class ESCNNTrainer(Trainer):
         if int(getattr(conf, 'mcs', -1)) <= -1:
             return None
         qm, code_rate = get_mcs(conf.mcs)
+        code_rate = getattr(self, 'synd_code_rate', None) or code_rate   # ekf.py low_rate_track: the codewords sent aren't at the MCS's rate
         ldpc_n = int(conf.num_res * payload_symbols_per_slot * int(qm))
         ldpc_k = int(ldpc_n * code_rate)
         crc_length = 24 if ldpc_k > 3824 else 16

@@ -312,6 +312,9 @@ _EKFI_STEP_CODES = {'ekfi': 0, 'ekfi1': 1, 'ekfi2': 2, 'ekfi3': 3, 'ekfi4': 4, '
 # 'ekfbpc' update only when the Sionna decode of the prior-weight LLRs passes CRC. Failed slots: predict only.
 _EKFBP_GATES = {'ekfbp': 'none', 'ekfbps': 'syndrome', 'ekfbpc': 'crc'}
 _BP_MODES = tuple(_EKFBP_GATES) + ('ekfibp', 'sgdsbp', 'ekfht', 'sgdht', 'ekfhtp', 'ekfbpp')   # modes that run the detached BP (bp_iters applies)
+# conf.low_rate_track: the codewords sent, and everything the tracking uses (labels, CRC, syndrome, re-decode), are at this
+# code rate. The MCS gives the modulation and the code rate the BLER is measured at - see _mcs_rate_fail.
+_LOW_RATE_TRACK_R = 0.21
 _CRC_MODES = ('ekfcrc', 'ekfrbht', 'ekfht', 'ekfhtp', 'sgdht')   # modes that take labels from CRC-passing decodes
 
 def _fmt_count(n: int) -> str:
@@ -375,6 +378,8 @@ def _build_ekf_filename_suffix(chan_text: str, mod_text: str, n_users: int, code
         return title_string.replace(" ", "_")
     title_string += '_frz=' + freeze_codes.get(conf.escnn_load_freeze, conf.escnn_load_freeze)
     title_string += escnn_no_scale_token() + trp_token()   # _noSc when scale_input=False, _trp when escnn_ekf_trp
+    if getattr(conf, 'low_rate_track', False):
+        title_string += '_lrt'   # _R= is the rate of the BLER, the tracking runs at _LOW_RATE_TRACK_R
     title_string += '_tf=' + str(getattr(conf, 'tsyn_fallback_iters', 0))
     title_string += '_dyn=' + getattr(conf, 'escnn_ekf_dynamics', 'ar1')
     title_string += '_a=' + str(getattr(conf, 'escnn_ekf_alpha', 0.99))
@@ -1086,6 +1091,28 @@ def _ekfcrc_update(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, rx_real_t: t
                                                  bit_mask=None if bit_mask is None else torch.from_numpy(bit_mask))
 
 
+def _mcs_rate_fail(mcs_codec, tx_stream: np.ndarray, llr_streams: dict, ldpc_n: int, num_slots: int, group_idx: int) -> dict:
+    """conf.low_rate_track: block failures at the MCS's code rate, on the slots that were sent at _LOW_RATE_TRACK_R.
+    Per slot and user: a random CRC+LDPC codeword c of the MCS's rate. The bits x that were really sent are c scrambled by
+    s = c XOR x, so descrambling (flipping the LLR signs where s = 1) gives exactly the decoder input of a slot that
+    carried c, with the same channel, noise and detector. Every stream is decoded for the same c.
+    mcs_codec: (codec, crc, number of information bits). llr_streams: {name: (n_users, num_slots*ldpc_n)}, L > 0 <=> bit 1.
+    Its bits come from their own generator, so the run's data, noise and tracking are the same as without it.
+    Returns {name: (n_users,) number of failed slots}."""
+    codec, crc, k = mcs_codec
+    rng = np.random.default_rng([int(conf.seed), 21, int(group_idx)])
+    n_users = tx_stream.shape[0]
+    fail = {name: np.zeros(n_users, dtype=int) for name in llr_streams}
+    for slot in range(num_slots):
+        win = slice(slot * ldpc_n, (slot + 1) * ldpc_n)
+        c = np.rint(np.asarray(codec.encode(crc.encode(rng.integers(0, 2, size=(n_users, k)))))) > 0.5
+        flip = np.where(c != (tx_stream[:, win] > 0.5), -1.0, 1.0)
+        for name, stream in llr_streams.items():
+            dec = codec.decode(stream[:, win] * flip)
+            fail[name] += np.asarray(crc_fail_mask(dec, crc.decode(dec))).reshape(-1).astype(int)
+    return fail
+
+
 def _ekfrb_update(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc, rx_real_t: torch.Tensor,
                   probs_for_aug: torch.Tensor, tx_bits: np.ndarray, num_bits_pilot: int, n_users: int, num_res: int,
                   ldpc_n: int, num_slots: int, real_bit_idx, group_idx: int):
@@ -1215,7 +1242,7 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
               ldpc_k: int, ldpc_n: int, noise_var: float, h: np.ndarray, group_size_slots: int,
               calib_slots: int, layout: dict, group_idx: int, base_index: int, base_cfo: float = 0.0,
               cfo_drift: float = 0.0, save_diag: bool = False, deepsic_trainer: DeepSICTrainer = None,
-              deeprx_trainer: DeepRxTrainer = None) -> dict:
+              deeprx_trainer: DeepRxTrainer = None, mcs_codec: tuple = None) -> dict:
     """Generate, transmit, LMMSE-estimate/equalize, EKF/SGD-update, and score one group of
     group_size_slots consecutive slots sharing a single channel realization. Each slot carries
     its own embedded DMRS used to estimate H for that same slot's payload - no separate
@@ -1734,6 +1761,18 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
                         _ekfcrc_update(*_rd_args, hybrid=False, do_predict=False,
                                        tag=('ekfrbht' if weights_track_mode == 'ekfrbht' else 'ekfht') + '-rd-label')
 
+    if mcs_codec is not None:
+        # low_rate_track: all of the above (decodes, labels, re-decode) was the tracking, at _LOW_RATE_TRACK_R. The BLERs are
+        # measured at the MCS's code rate, on the same LLRs as the BER and the MI - those don't depend on the flag.
+        fail_mcs = _mcs_rate_fail(mcs_codec, tx_stream, {'escnn': escnn_stream, 'lmmse': lmmse_stream}, ldpc_n,
+                                  group_size_slots, group_idx)
+        print(f"[lrt] group={group_idx} R_track={_LOW_RATE_TRACK_R} fail_track_escnn={int(bler_escnn_fail.sum())} "
+              f"fail_track_lmmse={int(bler_lmmse_fail.sum())} fail_mcs_escnn={int(fail_mcs['escnn'].sum())} "
+              f"fail_mcs_lmmse={int(fail_mcs['lmmse'].sum())} of {group_size_slots * n_users}", flush=True)
+        bler_escnn_fail, bler_lmmse_fail = fail_mcs['escnn'], fail_mcs['lmmse']
+        bler_escnn_user = (bler_escnn_fail / group_size_slots).tolist()
+        bler_lmmse_user = (bler_lmmse_fail / group_size_slots).tolist()
+
     # MI: genie-aided (ground-truth tx bits available since every slot is a known pilot),
     # from the same LDPC-decoder-input LLR/tx streams BLER used. The streams are kept for
     # _write_mi_ece_csvs (per-user MI, and MI/ECE over the whole run).
@@ -1766,10 +1805,12 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
             ber_user.append(n_err / tx_user.size)
             stream[user] = llr_user.reshape(-1)
         fail = np.zeros(n_users, dtype=int)
-        for slot in range(group_size_slots):
+        for slot in range(group_size_slots if mcs_codec is None else 0):
             win = slice(slot * ldpc_n, (slot + 1) * ldpc_n)
             decoded = codec.decode(stream[:, win])
             fail += crc_fail_mask(decoded, crc.decode(decoded)).astype(int)
+        if mcs_codec is not None:
+            fail = _mcs_rate_fail(mcs_codec, tx_stream, {name: stream}, ldpc_n, group_size_slots, group_idx)[name]
         llr_streams[name] = stream
         return {
             f'ber_{name}': ber_num / ber_den, f'ber_{name}_user': ber_user,
@@ -1971,6 +2012,8 @@ def _main_deepsic_only():
     if primary:
         raise ValueError(f"which_augment=ONLY_DEEPSIC: load_escnn_weights_primary={primary!r} is not supported "
                          f"(leave it empty).")
+    if getattr(conf, 'low_rate_track', False):
+        raise NotImplementedError("low_rate_track isn't implemented for which_augment='ONLY_DEEPSIC'")
     if conf.mcs <= -1 and not hasattr(conf, 'mod_data'):
         raise ValueError("which_augment=ONLY_DEEPSIC with mcs=-1 (uncoded) needs mod_data set.")
     if getattr(conf, 'mod_pilot', -1) > 0:
@@ -2145,6 +2188,15 @@ def main():
     crc_length = 24 if ldpc_k > 3824 else 16
     codec = LDPC5GCodec(k=ldpc_k + crc_length, n=ldpc_n)
     crc = CRC5GCodec(crc_length)
+    mcs_codec = None
+    if getattr(conf, 'low_rate_track', False):
+        mcs_codec = (codec, crc, ldpc_k)   # the MCS's code rate: only for the reported BLER
+        ldpc_k = int(ldpc_n * _LOW_RATE_TRACK_R)
+        crc_length = 24 if ldpc_k > 3824 else 16
+        codec = LDPC5GCodec(k=ldpc_k + crc_length, n=ldpc_n)
+        crc = CRC5GCodec(crc_length)
+        print(f"[lrt] low_rate_track: sent and tracked at R={_LOW_RATE_TRACK_R} (k={ldpc_k}, n={ldpc_n}), BLER measured at "
+              f"R={code_rate:.3f} (k={mcs_codec[2]}) of mcs={conf.mcs}", flush=True)
     rng = np.random.default_rng(seed=conf.seed)
 
     # num_bits_pilot: DMRS's payload REs carry real coded bits at the network's own bit-width, so
@@ -2167,6 +2219,8 @@ def main():
 
     escnn_trainer = ESCNNTrainer(num_bits_pilot, n_users, n_ants)
     escnn_trainer._initialize_detector(num_bits_pilot, n_users, n_ants)
+    if mcs_codec is not None:
+        escnn_trainer.synd_code_rate = _LOW_RATE_TRACK_R   # the syndrome is of the codewords that are sent
     best_weights_path = load_pretrained_weights(escnn_trainer)
     # One Adam per network for this whole run (= one SNR) instead of a fresh one per group -
     # see ESCNNTrainer._deep_learning_setup. Only the sgd_* modes ever reach _train_model here.
@@ -2309,7 +2363,7 @@ def main():
         stats = run_group(escnn_trainer, codec, crc, rng, qm, num_bits_pilot, mod_data, n_users, n_ants, num_res,
                            ldpc_k, ldpc_n, noise_var, h, group_size_slots, calib_slots_per_group, layout,
                            g, base_index, base_cfo=base_cfo, cfo_drift=cfo_drift, save_diag=save_diag,
-                           deepsic_trainer=deepsic_trainer, deeprx_trainer=deeprx_trainer)
+                           deepsic_trainer=deepsic_trainer, deeprx_trainer=deeprx_trainer, mcs_codec=mcs_codec)
         slot_lo = base_index + g * group_size_slots
         slot_hi = slot_lo + group_size_slots - 1
         stats['channel_drift_base_index'] = slot_lo

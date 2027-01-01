@@ -448,7 +448,12 @@ def _escnn_arch_tokens() -> str:
     _cSc (complex_scale=True).
     '' for the default one, so existing names and tags are unchanged. Result names carry the same _noSc,
     but the 2 layers as frz=2l."""
-    return ('_frz=2l' if escnn_two_layers_mode() else '') + escnn_no_scale_token()
+    return ('_frz=2l' if escnn_two_layers_mode() else '') + escnn_no_scale_token() + trp_token()
+
+
+def trp_token() -> str:
+    """'_trp' when the EKF's starting P is saved in / read from the weights file (conf.escnn_ekf_trp), else ''."""
+    return '_trp' if getattr(conf, 'escnn_ekf_trp', False) else ''
 
 
 def escnn_no_scale_token() -> str:
@@ -543,7 +548,7 @@ def _build_results_title(chan_text, mod_text, train_samples, n_users, epochs, it
                          'AUGMENT_DEEPRX': 'DRX', 'NO_AUGMENT': 'NOAUG'}
             title_string = title_string + '_wp=' + _wp_short.get(_wp, _wp)
     title_string = title_string + '_frz=' + freeze_codes.get(conf.escnn_load_freeze, conf.escnn_load_freeze)
-    title_string = title_string + escnn_no_scale_token()
+    title_string = title_string + escnn_no_scale_token() + trp_token()
     if conf.save_escnn_weights and weights_tag:
         title_string = title_string + '_w=' + weights_tag
     _tl_short = {'gfmi': 'gf', 'bce': 'bce', 'tent': 'tent', 'tsyn': 'tsyn'}
@@ -827,6 +832,7 @@ def resolve_auto_escnn_weights_tag():
             ('two_layers', ('_frz=2l_' in name) == escnn_two_layers_mode(), '_frz=2l_' in name),
             ('no_scale', ('_noSc_' in name) == ('_noSc' in _escnn_arch_tokens()), '_noSc_' in name),
             ('complex_scale', ('_cSc_' in name) == ('_cSc' in _escnn_arch_tokens()), '_cSc_' in name),
+            ('trp', ('_trp_' in name) == bool(trp_token()), '_trp_' in name),
             # make_64QAM_16QAM_percentage (the filename's _%_ token) must match this run's, so e.g. a 0%
             # run never picks up weights from a 100% run (trained on a lower modulation only, inside a
             # mod_pilot-sized network). A file without a _%_ token is treated as 0%. load_pct is this
@@ -1843,6 +1849,11 @@ def run_evaluate(escnn_trainer, deepsice2e_trainer, deeprx_trainer, deepsic_trai
                         extra_state['deepsic'] = deepsic_trainer.state_dict_for_save()
                     if run_deeprx and conf.which_augment == 'AUGMENT_DEEPRX':
                         extra_state['deeprx'] = deeprx_trainer.state_dict_for_save()
+                    # The EKF's starting P for these weights, from the symbols they were trained on (not the validation ones).
+                    if getattr(conf, 'escnn_ekf_trp', False):
+                        n_trn = int(pilot_chunk * TRAIN_PERCENTAGE / 100)
+                        extra_state['ekf_p0'] = escnn_trainer.compute_ekf_p0(rx_pilot[:n_trn], num_bits_pilot, n_users,
+                                                                             probs_for_aug[:n_trn])
                     escnn_trainer.save_weights(_long_path(weights_path), extra_state=extra_state or None)
                     extra_note = f" (+{'/'.join(extra_state)})" if extra_state else ""
                     print(f"[ESCNN] saved weights{extra_note}, tag={weights_tag} -> {weights_path}", flush=True)

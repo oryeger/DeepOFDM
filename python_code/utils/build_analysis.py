@@ -158,7 +158,7 @@ SAFE = lambda s: re.sub(r"[^A-Za-z0-9=_.,\-]", "", s)
 TRK_FAMILY = {"trk", "t", "csg", "lr", "ep", "bs", "loss", "tw", "po"}
 # Grouping for the Part 0 tracking-mode comparisons additionally ignores bpi (ekf.py emits it only
 # for the BP modes ekfbp/ekfht/sgdsbp/...). Kept out of TRK_FAMILY so mat_target's buckets don't move.
-CMP_FAMILY = TRK_FAMILY | {"bpi", "rbt"}   # rbt: ekfrb only
+CMP_FAMILY = TRK_FAMILY | {"bpi", "rbt"}   # rbt: ekfrb/ekfrbht only
 # Other tokens the Part 0 comparisons overlay as separate curves instead of separate figures (the
 # legend label gets the token when it varies within a figure) - for EKF runs (next to the tracking
 # mode) and for evaluate runs (no t= token) alike.
@@ -218,14 +218,14 @@ def mat_target(tag, k, diffs_k, short, aug_type):
 
 def _trk_group(k):
     """Presentation rank of a config's tracking mode: notrack, ekf, ekfi (incl. the ekfi1..ekfi6
-    debug ladder), sgdbcei, ekfbp (incl. ekfbps/ekfbpc/ekfcrc/ekfrb/ekfht), sgdsbp (incl. sgdht), then everything else
+    debug ladder), sgdbcei, ekfbp (incl. ekfbps/ekfbpc/ekfcrc/ekfrb/ekfrbht/ekfht), sgdsbp (incl. sgdht), then everything else
     (other modes, e.g. ekfibp, and configs with no t=/trk= token)."""
     mode = next((tok.split("=", 1)[1] for name, tok in _split_key_tokens(k) if name in ("trk", "t")), None)
     if mode is None:
         return 6
     if re.fullmatch(r"ekfi\d*", mode) or mode in ("ekfit", "ekfis"):
         return 2
-    if mode in ("ekfbp", "ekfbps", "ekfbpc", "ekfcrc", "ekfrb", "ekfht"):
+    if mode in ("ekfbp", "ekfbps", "ekfbpc", "ekfcrc", "ekfrb", "ekfrbht", "ekfht"):
         return 4
     return {"notrack": 0, "ekf": 1, "sgdbcei": 3, "sgdbceit": 3, "sgdis": 3, "sgdsbp": 5, "sgdht": 5}.get(mode, 6)
 

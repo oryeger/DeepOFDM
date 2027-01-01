@@ -40,7 +40,7 @@ class LDPC5GCodec:
         self.encoder = LDPC5GEncoder(k, n)
         self.decoder = LDPC5GDecoder(self.encoder, num_iter=num_iter, hard_out=hard_out)
         self._num_iter = num_iter
-        self._soft_decoder = None   # built on the first decode_soft() call
+        self._soft_decoders = {}   # {number of iterations: decoder}, each built on its first decode_soft() call
 
     def encode(self, bits: np.ndarray) -> np.ndarray:
         """
@@ -60,14 +60,16 @@ class LDPC5GCodec:
         decoded_bits = self.decoder(llr_tf)
         return decoded_bits.numpy()
 
-    def decode_soft(self, llr: np.ndarray) -> np.ndarray:
+    def decode_soft(self, llr: np.ndarray, num_iter: int = None) -> np.ndarray:
         """
         Output LLRs of the same Sionna decoder (same code and number of iterations as decode()), for all n
         transmitted coded bits instead of the hard information bits.
         llr: shape [batch_size, n], dtype=float (log-likelihood ratios, L > 0 <=> bit 1)
+        num_iter: stop after this many BP iterations instead (None = the same number as decode())
         Returns output LLRs: shape [batch_size, n], same sign convention
         """
-        if self._soft_decoder is None:
-            self._soft_decoder = LDPC5GDecoder(self.encoder, num_iter=self._num_iter, hard_out=False,
-                                               return_infobits=False)
-        return self._soft_decoder(tf.convert_to_tensor(llr, dtype=tf.float32)).numpy()
+        num_iter = self._num_iter if num_iter is None else int(num_iter)
+        if num_iter not in self._soft_decoders:
+            self._soft_decoders[num_iter] = LDPC5GDecoder(self.encoder, num_iter=num_iter, hard_out=False,
+                                                          return_infobits=False)
+        return self._soft_decoders[num_iter](tf.convert_to_tensor(llr, dtype=tf.float32)).numpy()

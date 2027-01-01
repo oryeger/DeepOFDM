@@ -6,7 +6,7 @@ from typing import List
 import numpy as np
 import torch
 from torch import nn
-from torch.func import functional_call
+from torch.func import functional_call, jacrev, vmap
 from torch.optim import Adam
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -511,11 +511,93 @@ class ESCNNTrainer(Trainer):
         if not hasattr(self, '_ekf_trackers'):
             self._ekf_trackers = [[EkfParamTracker(net, dynamics, alpha, sigma_p0, sigma_q, r_floor, r_scale, chunk_size)
                                     for net in nets] for nets in self.detector]
+            if getattr(conf, 'escnn_ekf_trp', False):
+                self._set_ekf_p0_from_weights()
         else:
             for nets, tracker_row in zip(self.detector, self._ekf_trackers):
                 for net, tracker in zip(nets, tracker_row):
                     tracker.rebind(net)
         return self._ekf_trackers
+
+    def _set_ekf_p0_from_weights(self):
+        """conf.escnn_ekf_trp: start every tracker's P from the loaded weights file's 'ekf_p0' entry (compute_ekf_p0) instead of
+        sigma_p0^2 * I."""
+        if getattr(self, '_loaded_ekf_p0', None) is None:
+            raise ValueError("escnn_ekf_trp: True needs weights trained with escnn_ekf_trp: True (_trp in the file name) - the loaded file has no P")
+        for user, row in enumerate(self._ekf_trackers):
+            for i, tracker in enumerate(row):
+                entry = self._loaded_ekf_p0[user][i]
+                if list(entry['names']) != list(tracker.param_names) or entry['P'].shape != tracker.P.shape:
+                    raise ValueError(f"escnn_ekf_trp: the P in the weights file is for {list(entry['names'])}, the EKF tracks "
+                                     f"{tracker.param_names} (escnn_load_freeze)")
+                tracker.P = entry['P'].to(device=tracker.P.device, dtype=tracker.P.dtype).clone()
+                print(f"[ekf-p0] user={user} it={i} P starts from the weights file: {self._p0_std_text(tracker.P, tracker.param_names, tracker.numels)}",
+                      flush=True)
+
+    @staticmethod
+    def _p0_std_text(P: torch.Tensor, names, numels) -> str:
+        """min/median/max of sqrt(diag P) per tracked layer."""
+        std = P.diagonal().clamp(min=0).sqrt().cpu()
+        return "std(min/med/max) " + " ".join(f"{n}:{v.min().item():.2e}/{v.median().item():.2e}/{v.max().item():.2e}"
+                                              for n, v in zip(names, std.split(list(numels))))
+
+    def compute_ekf_p0(self, rx_real: torch.Tensor, num_bits: int, n_users: int, probs_in: torch.Tensor = None,
+                       batch_symbols: int = 32) -> dict:
+        """Starting P of the EKF for the current (just trained / loaded) weights: the P the EKF itself would have after
+        measuring all the training bits, with the weights held fixed (Laplace approximation):
+            P0 = (I / sigma_p0^2 + sum_b g_b g_b^T / R_b)^-1
+        b runs over every bit of rx_real, h_b = tanh(L_b/2) is the EKF's label measurement up to the bit's sign (which
+        cancels in both terms, so the bits themselves aren't needed), g_b = dh_b/dtheta, and
+        R_b = max(1 - h_b^2, escnn_ekf_r_floor), i.e. the EKF's R with r_scale = 1: each bit counts once.
+        theta = the parameters escnn_load_freeze leaves trainable, in EkfParamTracker's order. The weights don't change.
+        rx_real / probs_in: as in _online_training. Returns {user: {iteration: {'P', 'names', 'sigma_p0', 'num_bits'}}},
+        saved in the weights file under 'ekf_p0'."""
+        if conf.make_64QAM_16QAM_percentage:
+            raise ValueError("compute_ekf_p0: mixed-modulation pilots (make_64QAM_16QAM_percentage > 0) aren't supported")
+        sigma_p0 = float(getattr(conf, 'escnn_ekf_sigma_p0', 0.1))
+        r_floor = float(getattr(conf, 'escnn_ekf_r_floor', 0.4))
+        rx = rx_real.to(DEVICE).unsqueeze(-1)
+        if getattr(conf, 'which_augment', 'NO_AUGMENT') == 'NO_AUGMENT' or probs_in is None:
+            probs_vec = self._initialize_probs_for_infer(rx, num_bits, n_users)
+        else:
+            probs_vec = probs_in.to(DEVICE)
+        if conf.no_probs:
+            rx_prob = rx
+        elif getattr(conf, 'no_samples', False):
+            rx_prob = probs_vec
+        else:
+            rx_prob = torch.cat((rx, probs_vec), dim=1)
+        rx_prob = rx_prob.float()
+
+        out = {}
+        for user in range(n_users):
+            out[user] = {}
+            for i, net in enumerate(self.detector[user][:ESCNN_ITERATIONS]):
+                params = {n: p.detach() for n, p in net.named_parameters() if p.requires_grad}
+                names, numels = list(params), [p.numel() for p in params.values()]
+                if not names:
+                    raise ValueError("compute_ekf_p0: escnn_load_freeze leaves nothing to track")
+
+                def h_symbol(prm, x):                          # one OFDM symbol: all its bits
+                    _, llrs = functional_call(net, prm, (x.unsqueeze(0),))
+                    h = torch.tanh(0.5 * llrs.reshape(-1))
+                    return h, h
+
+                jac = vmap(jacrev(h_symbol, has_aux=True), in_dims=(None, 0))   # symbols don't share anything but theta
+                info = torch.eye(sum(numels), dtype=torch.float64, device=DEVICE) / sigma_p0 ** 2
+                n_b = 0
+                for x in rx_prob.split(batch_symbols):
+                    J, h = jac(params, x)
+                    G = torch.cat([J[n].reshape(h.numel(), -1) for n in names], dim=1)
+                    G = G / (1.0 - h.reshape(-1, 1) ** 2).clamp(min=r_floor).sqrt()
+                    info += (G.T @ G).double()
+                    n_b += h.numel()
+                P = torch.cholesky_inverse(torch.linalg.cholesky(0.5 * (info + info.T))).float()
+                P = 0.5 * (P + P.T)
+                print(f"[ekf-p0] user={user} it={i} P computed from {n_b} training bits: {self._p0_std_text(P, names, numels)}",
+                      flush=True)
+                out[user][i] = {'P': P.cpu(), 'names': names, 'sigma_p0': sigma_p0, 'num_bits': n_b}
+        return out
 
     def ekf_predict_only(self):
         """EKF time step alone, at the START of a group (ekf.py's ekfcrc/ekfht): predict every
@@ -815,7 +897,7 @@ class ESCNNTrainer(Trainer):
         its BCE via _online_training's real_bit_idx). Label steps only (ekfi_step 0/1, no
         fail_step); None = every channel.
 
-        bit_mask (optional, bool, same layout as tx; ekf.py's 'ekfrb'): on a label slot (step R0) only the bits
+        bit_mask (optional, bool, same layout as tx; ekf.py's 'ekfrb'/'ekfrbht'): on a label slot (step R0) only the bits
         where it is True get a measurement row; a slot with every bit True is the plain label update. The
         slots/users to skip are still update_mask's. The log diagnostics keep all the bits.
 
@@ -923,7 +1005,7 @@ class ESCNNTrainer(Trainer):
                                   f"update skipped (masked){log_suffix}", flush=True)
                         continue
 
-                    # ekfrb: the rows (bits) this slot measures; None = all of them
+                    # ekfrb/ekfrbht: the rows (bits) this slot measures; None = all of them
                     keep = None
                     if bit_mask is not None:
                         keep = bit_mask[:, user, :].reshape(-1, num_bits, num_res)[sl].reshape(-1).to(DEVICE)
@@ -1147,7 +1229,7 @@ class ESCNNTrainer(Trainer):
 
     @staticmethod
     def out_llr_stats_log(llr_in, llr_out, tx_bits, crc_ok: bool, prefix: str, num_res: int = None):
-        """Passive log (ekfis/ekfit/ekfrb, log_train_every_epochs > 0): one '[llrout]' line per scored codeword on
+        """Passive log (ekfis/ekfit/ekfrb/ekfrbht, log_train_every_epochs > 0): one '[llrout]' line per scored codeword on
         the Sionna LDPC decoder's OUTPUT LLRs of the transmitted coded bits (LDPC5GCodec.decode_soft on the same LLRs
         that were scored), split by whether their sign is right. Nothing here touches the weights or the scoring.
         llr_in / llr_out / tx_bits: (n,) ESCNN's LLRs, the output LLRs (L > 0 <=> bit 1) and the true bits of one codeword.
@@ -1176,6 +1258,25 @@ class ESCNNTrainer(Trainer):
               f"out_right={int(ok_out.sum())} out_wrong={int((~ok_out).sum())} "
               f"fixed={int((~ok_in & ok_out).sum())} broken={int((ok_in & ~ok_out).sum())} "
               f"right|L|={st(ok_out)} wrong|L|={st(~ok_out)} thr {thr} inw {inw}{chan}", flush=True)
+
+    LLR_ITER_LOG = (1, 2, 3, 5, 10)   # BP iterations of the '[llrit]' line, next to the decoder's full number
+
+    @staticmethod
+    def llr_iter_stats_log(llr_in, outs: dict, tx_bits, crc_ok: bool, prefix: str):
+        """Passive log, next to '[llrout]': one '[llrit]' line per scored codeword on what the Sionna LDPC decoder did to
+        ESCNN's bits after fewer BP iterations. outs: {iterations: (n,) output LLRs of LDPC5GCodec.decode_soft}.
+        it N T:fixed/broken = after N iterations, bits with |output LLR| > T that the decoder turned right / wrong
+        relative to the signs of ESCNN's own LLRs. all T:right/wrong = all the bits with |output LLR| > T."""
+        l_in, bits = np.asarray(llr_in).reshape(-1), np.asarray(tx_bits).reshape(-1) > 0.5
+        ok_in = (l_in > 0) == bits
+        parts = []
+        for n_it, o in outs.items():
+            o = np.asarray(o).reshape(-1)
+            ok, mag = (o > 0) == bits, np.abs(o)
+            parts.append(f"it {n_it} " + " ".join(
+                f"{T}:{int((ok & ~ok_in & (mag > T)).sum())}/{int((~ok & ok_in & (mag > T)).sum())}" for T in (0, 1, 2, 3, 5))
+                + " all " + " ".join(f"{T}:{int((ok & (mag > T)).sum())}/{int((~ok & (mag > T)).sum())}" for T in (0, 1, 2, 3, 5)))
+        print(f"[llrit] {prefix} crc={'OK' if crc_ok else 'FAIL'} in_wrong={int((~ok_in).sum())} | " + " | ".join(parts), flush=True)
 
     _LADDER_BP_ITERS = 10   # DEBUG-LADDER RBP: default sum-product iterations (config: bp_iters)
 
@@ -1661,6 +1762,7 @@ class ESCNNTrainer(Trainer):
     def load_weights(self, path: str):
         """Load weights previously written by save_weights into the current (user, iteration) networks."""
         state = torch.load(path, map_location=DEVICE, weights_only=True)
+        self._loaded_ekf_p0 = state.get('ekf_p0')   # None in files trained without conf.escnn_ekf_trp - see _set_ekf_p0_from_weights
         for user, nets in enumerate(self.detector):
             for i, net in enumerate(nets):
                 net.load_state_dict(state[user][i])

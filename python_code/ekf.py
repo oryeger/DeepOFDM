@@ -94,12 +94,18 @@ here - see config.yaml's weights_track_mode comment):
   'ekfcrc' - decision-directed ekfi on the scored slots, after scoring (causal): every (slot, user)
       whose Sionna decode of ESCNN's OR LMMSE's LLRs passes CRC is re-encoded and used as ekfi's
       labels; no update when both fail. See _ekfcrc_update.
-  'ekfrb' - 'ekfcrc' plus reliable bits: where no CRC passes, the update uses the hard decisions of the
-      LDPC decoder's output LLRs of ESCNN's codeword (LDPC5GCodec.decode_soft), only at the coded bits with
-      |output LLR| > escnn_ekf_rb_thr, as ekfi's labels - the other bits get no measurement row. Same R
-      (escnn_ekf_r_floor / escnn_ekf_r_scale) as the CRC labels; no re-decode, causal like ekfcrc.
-  escnn_ekf_lmmse_crc: False makes LMMSE's CRC unavailable to every CRC-driven mode ('ekfcrc', 'ekfrb',
+  'ekfrb' - reliable bits, no CRC anywhere: the LDPC decoder's counterpart of 'ekfbp', in ekfbp's order. One
+      EKF predict per group, ESCNN and the LDPC decoder run on each slot, one update per slot with the hard
+      decisions of the decoder's output LLRs (LDPC5GCodec.decode_soft) as ekfi's labels, only at the coded bits
+      with |output LLR| > escnn_ekf_rb_thr (the other bits get no measurement row), and only then is the group
+      detected, decoded and scored, with the updated weights. Same R as the CRC labels. See _ekfrb_update.
+  'ekfrbht' - hybrid ('ekfht' with reliable bits instead of the BP syndrome): 'ekfcrc' on the CRC-passing
+      (slot, user)s, and ekfrb's measurement where no CRC passes. Those slots are then re-detected with the
+      just-updated weights and decoded again, exactly as in 'ekfht' (a pass counts as a success and adds a
+      label-only update).
+  escnn_ekf_lmmse_crc: False makes LMMSE's CRC unavailable to every CRC-driven mode ('ekfcrc', 'ekfrbht',
       'ekfht', 'ekfhtp', 'sgdht'): only ESCNN's own decode can give labels (pilotless). Default True.
+      Not in the output file names - tell such runs apart by cur_str.
   'ekfht' - hybrid: 'ekfcrc' on the CRC-passing (slot, user)s, and ekfbp's BP syndrome measurement
       (bp_iters) on those where both decodes fail - one EKF, one predict per group, one update per
       slot from whichever source it has. Then slots where both decodes fail are re-detected with the just-updated weights and decoded again (one detection <-> adaptation
@@ -239,7 +245,7 @@ from python_code.detectors.escnn.escnn_trainer import ESCNNTrainer
 from python_code.detectors.lmmse.lmmse_equalizer import LMMSE_MAXLOG_LLR_SCALE, LmmseDemod
 from python_code.detectors.sphere.sphere_decoder import SphereDecoder
 from python_code.evaluate import (AUGMENT_SHORT_MAP, calc_ece_from_ldpc, calc_mi_from_ldpc,
-                                  check_weights_augment_match, escnn_no_scale_token,
+                                  check_weights_augment_match, trp_token, escnn_no_scale_token,
                                   resolve_load_weights_primary,
                                    crc_fail_mask, resolve_auto_escnn_weights_tag, resolve_load_weights_snr,
                                  warn_weights_clip_mismatch)
@@ -306,7 +312,7 @@ _EKFI_STEP_CODES = {'ekfi': 0, 'ekfi1': 1, 'ekfi2': 2, 'ekfi3': 3, 'ekfi4': 4, '
 # 'ekfbpc' update only when the Sionna decode of the prior-weight LLRs passes CRC. Failed slots: predict only.
 _EKFBP_GATES = {'ekfbp': 'none', 'ekfbps': 'syndrome', 'ekfbpc': 'crc'}
 _BP_MODES = tuple(_EKFBP_GATES) + ('ekfibp', 'sgdsbp', 'ekfht', 'sgdht', 'ekfhtp', 'ekfbpp')   # modes that run the detached BP (bp_iters applies)
-_CRC_MODES = ('ekfcrc', 'ekfrb', 'ekfht', 'ekfhtp', 'sgdht')   # modes that take labels from CRC-passing decodes
+_CRC_MODES = ('ekfcrc', 'ekfrbht', 'ekfht', 'ekfhtp', 'sgdht')   # modes that take labels from CRC-passing decodes
 
 def _fmt_count(n: int) -> str:
     """Compact tag=value form for a large integer count: whole thousands print as e.g. '20k'/'5k'
@@ -368,7 +374,7 @@ def _build_ekf_filename_suffix(chan_text: str, mod_text: str, n_users: int, code
         title_string += '_' + conf.cur_str
         return title_string.replace(" ", "_")
     title_string += '_frz=' + freeze_codes.get(conf.escnn_load_freeze, conf.escnn_load_freeze)
-    title_string += escnn_no_scale_token()   # _noSc when scale_input=False
+    title_string += escnn_no_scale_token() + trp_token()   # _noSc when scale_input=False, _trp when escnn_ekf_trp
     title_string += '_tf=' + str(getattr(conf, 'tsyn_fallback_iters', 0))
     title_string += '_dyn=' + getattr(conf, 'escnn_ekf_dynamics', 'ar1')
     title_string += '_a=' + str(getattr(conf, 'escnn_ekf_alpha', 0.99))
@@ -384,10 +390,8 @@ def _build_ekf_filename_suffix(chan_text: str, mod_text: str, n_users: int, code
     if track_mode in _BP_MODES:
         _bpi = getattr(conf, 'bp_iters', None)
         title_string += '_bpi=' + str(10 if _bpi is None else int(_bpi))
-    if track_mode == 'ekfrb':
+    if track_mode in ('ekfrb', 'ekfrbht'):
         title_string += '_rbt=' + f"{float(getattr(conf, 'escnn_ekf_rb_thr', 5.0)):g}"
-    if track_mode in _CRC_MODES and not getattr(conf, 'escnn_ekf_lmmse_crc', True):
-        title_string += '_lc=0'   # labels from ESCNN's own CRC only; no token = LMMSE's CRC also used
     title_string += '_lr=' + f"{getattr(conf, 'learning_rate', 5.0e-3):.0e}".replace('e-0', 'e-').replace('e+0', 'e+')
     if track_mode in ('sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdis', 'sgdht'):
         title_string += '_ep=' + str(getattr(conf, 'epochs', 100))
@@ -1012,7 +1016,7 @@ def _ekfcrc_update(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, rx_real_t: t
                    lmmse_decoded_slots: list, lmmse_fail_slots: list,
                    num_bits_pilot: int, n_users: int, num_res: int, ldpc_n: int, group_idx: int,
                    hybrid: bool = False, do_predict: bool = True, tag: str = None, rb_out_slots: list = None):
-    """weights_track_mode='ekfcrc' / 'ekfrb' / 'ekfht': decision-directed ekfi. Each scored slot's ESCNN and
+    """weights_track_mode='ekfcrc' / 'ekfrbht' / 'ekfht': decision-directed ekfi. Each scored slot's ESCNN and
     LMMSE LLRs were already decoded by the Sionna LDPC decoder for BLER; for every (slot, user)
     where EITHER decode passes CRC (crc_fail_mask - an all-zero decode counts as a failure), the
     passing decode's info+CRC bits (ESCNN's when both pass) are re-encoded into the transmitted
@@ -1028,7 +1032,7 @@ def _ekfcrc_update(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, rx_real_t: t
     group (non-zero = a CRC false pass) and the trainer's cos_true/tx_wrong log fields.
     do_predict=False / tag: used by ekfht's re-decode second (label-only) pass on the same group -
     no second predict, and its own log tag.
-    rb_out_slots ('ekfrb'): per slot, the LDPC decoder's output LLRs of ESCNN's codewords, (n_users, ldpc_n),
+    rb_out_slots ('ekfrbht'): per slot, the LDPC decoder's output LLRs of ESCNN's codewords, (n_users, ldpc_n),
     L > 0 <=> bit 1. A (slot, user) with no CRC pass is updated with their signs as labels, only on the bits
     with |L| > conf.escnn_ekf_rb_thr (no bit above it: no update)."""
     num_slots = len(escnn_decoded_slots)
@@ -1037,7 +1041,7 @@ def _ekfcrc_update(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, rx_real_t: t
     ok = np.zeros((num_slots, n_users), dtype=bool)
     ok_escnn = np.zeros((num_slots, n_users), dtype=bool)
     ok_lmmse = np.zeros((num_slots, n_users), dtype=bool)
-    ok_rb = np.zeros((num_slots, n_users), dtype=bool)       # ekfrb: no CRC pass, >= 1 reliable bit
+    ok_rb = np.zeros((num_slots, n_users), dtype=bool)       # ekfrbht: no CRC pass, >= 1 reliable bit
     bit_mask = None if rb_out_slots is None else np.ones(tx_bits.shape, dtype=bool)
     rb_thr = float(getattr(conf, 'escnn_ekf_rb_thr', 5.0))
     label_err = []
@@ -1065,7 +1069,7 @@ def _ekfcrc_update(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, rx_real_t: t
             if ok[s, u]:
                 labels[rows, u, :] = cw[u].reshape(rows_per_slot, num_res)
                 label_err.append(float((labels[rows, u, :] != tx_bits[rows, u, :]).mean()))
-    tag = tag or ('ekfht' if hybrid else 'ekfcrc' if rb_out_slots is None else 'ekfrb')
+    tag = tag or ('ekfht' if hybrid else 'ekfcrc' if rb_out_slots is None else 'ekfrbht')
     src = '+'.join(n for n, m in (('CRC', ok), ('RB', ok_rb)) if m.any()) or 'CRC'
     print(f"[{tag}] group={group_idx} crc_ok={int(ok.sum())}/{ok.size} "
           f"(escnn={int(ok_escnn.sum())} lmmse={int(ok_lmmse.sum())} lmmse_only={int((ok_lmmse & ~ok_escnn).sum())}) "
@@ -1080,6 +1084,51 @@ def _ekfcrc_update(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, rx_real_t: t
                                                  tx_diag=torch.from_numpy(tx_bits.astype(np.float32)),
                                                  do_predict=do_predict,
                                                  bit_mask=None if bit_mask is None else torch.from_numpy(bit_mask))
+
+
+def _ekfrb_update(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc, rx_real_t: torch.Tensor,
+                  probs_for_aug: torch.Tensor, tx_bits: np.ndarray, num_bits_pilot: int, n_users: int, num_res: int,
+                  ldpc_n: int, num_slots: int, real_bit_idx, group_idx: int):
+    """weights_track_mode='ekfrb': one EKF update per slot from the LDPC decoder's reliable output bits, with no CRC.
+    Runs after the group's predict and before it is scored (ekfbp's order): ESCNN with the predicted weights ->
+    decoder output LLRs of the coded bits (codec.decode_soft, L > 0 <=> bit 1) -> their signs are ekfi's labels at
+    the bits with |L| > conf.escnn_ekf_rb_thr. A (slot, user) with no such bit gets no update.
+    tx_bits and the CRC of these prior-weight LLRs (crc_before) are used only for the log."""
+    thr = float(getattr(conf, 'escnn_ekf_rb_thr', 5.0))
+    log_stats = getattr(conf, 'log_train_every_epochs', 0) > 0
+    rows_per_slot = ldpc_n // num_res
+    _, llrs = escnn_trainer._forward(rx_real_t, num_bits_pilot, n_users, conf.iterations, probs_for_aug)
+    llrs = llrs[-1].squeeze(-1).cpu().numpy()                  # (symbols, num_bits_pilot*n_users, num_res)
+    stream = np.stack([llrs[:, u * num_bits_pilot:(u + 1) * num_bits_pilot, :][:, real_bit_idx, :].reshape(-1)
+                       for u in range(n_users)])               # same layout as the scored LDPC-input streams
+    labels = np.zeros(tx_bits.shape, dtype=np.float32)
+    bit_mask = np.zeros(tx_bits.shape, dtype=bool)
+    ok_before = 0
+    for s in range(num_slots):
+        win = slice(s * ldpc_n, (s + 1) * ldpc_n)
+        rows = slice(s * rows_per_slot, (s + 1) * rows_per_slot)
+        out = codec.decode_soft(stream[:, win])
+        for u in range(n_users):
+            o = out[u].reshape(rows_per_slot, num_res)
+            labels[rows, u, :] = (o > 0).astype(np.float32)
+            bit_mask[rows, u, :] = np.abs(o) > thr
+        if log_stats:
+            dec = codec.decode(stream[:, win])
+            passed = ~np.asarray(crc_fail_mask(dec, crc.decode(dec))).reshape(-1).astype(bool)
+            ok_before += int(passed.sum())
+            for u in range(n_users):
+                escnn_trainer.out_llr_stats_log(stream[u, win], out[u], tx_bits[rows, u, :].reshape(-1), bool(passed[u]),
+                                                f"det=escnn group={group_idx} slot={s} user={u}", num_res=num_res)
+    mask = np.stack([bit_mask[s * rows_per_slot:(s + 1) * rows_per_slot].any(axis=(0, 2)) for s in range(num_slots)])
+    n_bits, n_wrong = int(bit_mask.sum()), int((bit_mask & (labels != tx_bits)).sum())
+    print(f"[ekfrb] group={group_idx} rb_slots={int(mask.sum())}/{mask.size} bits={n_bits} wrong={n_wrong}"
+          + (f" crc_before={ok_before}/{mask.size}" if log_stats else ""), flush=True)
+    escnn_trainer.ekf_predict_update_supervised(rx_real_t, torch.from_numpy(labels), num_bits_pilot, n_users,
+                                                 conf.iterations, probs_for_aug,
+                                                 payload_symbols_per_slot=_DMRS_NUM_PAYLOAD_SYMB,
+                                                 ekfi_step=0, update_mask=mask, log_suffix=" src=RB",
+                                                 tx_diag=torch.from_numpy(tx_bits.astype(np.float32)),
+                                                 do_predict=False, bit_mask=torch.from_numpy(bit_mask))
 
 
 def _sgdht_update(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, rx_real_t: torch.Tensor,
@@ -1382,12 +1431,17 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
                                           tx_ref=torch.from_numpy(tx_bits.astype(np.float32)),
                                           use_bp=(weights_track_mode in _EKFBP_GATES), crc_check_fn=_crc_check_fn,
                                           bp_gate=_EKFBP_GATES.get(weights_track_mode, 'none'))
-    elif weights_track_mode in ('ekfcrc', 'ekfrb', 'ekfht', 'sgdht', 'ekfis', 'sgdis'):
+    elif weights_track_mode == 'ekfrb':
+        # Like ekfbp: predict, one update per slot from the slot itself (no CRC, no true bits), then score below.
+        escnn_trainer.ekf_predict_only()
+        _ekfrb_update(escnn_trainer, codec, crc, rx_real_t, probs_for_aug, tx_bits, num_bits_pilot, n_users,
+                      num_res, ldpc_n, group_size_slots, real_bit_idx, group_idx)
+    elif weights_track_mode in ('ekfcrc', 'ekfrbht', 'ekfht', 'sgdht', 'ekfis', 'sgdis'):
         # Decision-directed (+ BP fallback for ekfht/sgdht): updated after this group is scored and
         # decoded - see below. EKF modes: the predict runs HERE, before scoring, so detection uses the
         # prior theta_{t|t-1} (predict -> detect -> update); the updates below then skip their own predict.
         # 'ekfis'/'sgdis' (genie, causal): same order, the update after scoring uses the true bits.
-        if weights_track_mode in ('ekfcrc', 'ekfrb', 'ekfht', 'ekfis'):
+        if weights_track_mode in ('ekfcrc', 'ekfrbht', 'ekfht', 'ekfis'):
             escnn_trainer.ekf_predict_only()
     else:
         # escnn_frozen mirrors evaluate.py's own guard before calling _online_training (Adam
@@ -1555,7 +1609,7 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
     bler_lmmse_fail = np.zeros(n_users, dtype=int)
     escnn_decoded_slots, escnn_fail_slots = [], []   # kept for weights_track_mode='ekfcrc'/'ekfht'
     lmmse_decoded_slots, lmmse_fail_slots = [], []   # ditto - LMMSE decodes are a second label source
-    escnn_out_slots = []   # weights_track_mode='ekfrb': the decoder's output LLRs of the coded bits
+    escnn_out_slots = []   # weights_track_mode='ekfrbht': the decoder's output LLRs of the coded bits
     for slot in range(group_size_slots):
         win = slice(slot * ldpc_n, (slot + 1) * ldpc_n)
         decoded_escnn = codec.decode(escnn_stream[:, win])
@@ -1569,12 +1623,17 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
         lmmse_decoded_slots.append(decoded_lmmse)
         lmmse_fail_slots.append(np.asarray(lmmse_fail).reshape(-1).astype(bool))
 
-        _log_out = weights_track_mode in ('ekfis', 'ekfit', 'ekfrb') and getattr(conf, 'log_train_every_epochs', 0) > 0
-        if weights_track_mode == 'ekfrb' or _log_out:
-            # The same decoder's output LLRs of the transmitted bits: ekfrb's labels, and the [llrout] log line
+        _log_out = weights_track_mode in ('ekfis', 'ekfit', 'ekfrbht') and getattr(conf, 'log_train_every_epochs', 0) > 0
+        if weights_track_mode == 'ekfrbht' or _log_out:
+            # The same decoder's output LLRs of the transmitted bits: ekfrbht's labels, and the [llrout] log line
             escnn_out = codec.decode_soft(escnn_stream[:, win])
             escnn_out_slots.append(escnn_out)
+            _outs = {n_it: codec.decode_soft(escnn_stream[:, win], n_it) for n_it in escnn_trainer.LLR_ITER_LOG} if _log_out else {}
             for user in range(n_users if _log_out else 0):
+                escnn_trainer.llr_iter_stats_log(escnn_stream[user, win],
+                                                 {**{k: v[user] for k, v in _outs.items()}, codec._num_iter: escnn_out[user]},
+                                                 tx_stream[user, win], not escnn_fail_slots[-1][user],
+                                                 f"det=escnn group={group_idx} slot={slot} user={user}")
                 escnn_trainer.out_llr_stats_log(escnn_stream[user, win], escnn_out[user], tx_stream[user, win],
                                                 not escnn_fail_slots[-1][user],
                                                 f"det=escnn group={group_idx} slot={slot} user={user}", num_res=num_res)
@@ -1624,14 +1683,14 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
                            escnn_decoded_slots, escnn_fail_slots, lmmse_decoded_slots, lmmse_fail_slots,
                            num_bits_pilot, n_users, num_res, ldpc_n, group_idx,
                            hybrid=(weights_track_mode in ('ekfht', 'ekfhtp')),
-                           rb_out_slots=(escnn_out_slots if weights_track_mode == 'ekfrb' else None),
+                           rb_out_slots=(escnn_out_slots if weights_track_mode == 'ekfrbht' else None),
                            do_predict=False)   # predict already ran before scoring (ekf_predict_only; ekfhtp: the DMRS update)
 
-        if weights_track_mode in ('ekfht', 'sgdht', 'ekfhtp'):
+        if weights_track_mode in ('ekfht', 'sgdht', 'ekfhtp', 'ekfrbht'):
             _rd_tag = weights_track_mode
             # Re-decode (always on for ekfht and sgdht): one detection <-> adaptation iteration on the slots/users where BOTH
             # decoders failed (the receiver has no correct block for them). The hybrid update above
-            # already applied BP's syndrome step on exactly those slots; re-run ESCNN with the updated
+            # already applied BP's syndrome step (ekfrbht: the reliable bits) on exactly those slots; re-run ESCNN with the updated
             # weights on the same received slot and decode again. The re-run output becomes the
             # receiver's final output for those (slot, user)s (BER/BLER/MI below use it); a pass
             # yields exact labels for a second, label-only EKF update (no second predict).
@@ -1672,7 +1731,8 @@ def run_group(escnn_trainer: ESCNNTrainer, codec: LDPC5GCodec, crc: CRC5GCodec, 
                     if weights_track_mode == 'sgdht':
                         _sgdht_update(*_rd_args, labels_only=True, tag='sgdht-rd-label')
                     else:
-                        _ekfcrc_update(*_rd_args, hybrid=False, do_predict=False, tag='ekfht-rd-label')
+                        _ekfcrc_update(*_rd_args, hybrid=False, do_predict=False,
+                                       tag=('ekfrbht' if weights_track_mode == 'ekfrbht' else 'ekfht') + '-rd-label')
 
     # MI: genie-aided (ground-truth tx bits available since every slot is a known pilot),
     # from the same LDPC-decoder-input LLR/tx streams BLER used. The streams are kept for
@@ -2058,7 +2118,7 @@ def main():
     # file again ('ekf' mode doesn't use it at all - ekf_predict_update never reads
     # conf.training_loss - so any value is fine there).
     weights_track_mode = getattr(conf, 'weights_track_mode', 'ekf')
-    _MODE_CHOICES = ('ekf', 'ekfbp', 'ekfbps', 'ekfbpc', 'ekfcrc', 'ekfrb', 'ekfht', 'ekfhtp', 'ekfbpp', 'ekfi', 'ekfit', 'ekfis', 'ekfp', 'sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdis', 'sgdht', 'notrack') + tuple(
+    _MODE_CHOICES = ('ekf', 'ekfbp', 'ekfbps', 'ekfbpc', 'ekfcrc', 'ekfrb', 'ekfrbht', 'ekfht', 'ekfhtp', 'ekfbpp', 'ekfi', 'ekfit', 'ekfis', 'ekfp', 'sgdsyn', 'sgdsbp', 'sgdbce', 'sgdbcei', 'sgdbceit', 'sgdis', 'sgdht', 'notrack') + tuple(
         m for m in _EKFI_STEP_CODES if m != 'ekfi')  # DEBUG-LADDER: R1..R6, R4s, R4m
     if weights_track_mode not in _MODE_CHOICES:
         raise ValueError(f"weights_track_mode={weights_track_mode!r} not in {_MODE_CHOICES}.")
@@ -2188,9 +2248,13 @@ def main():
                       "re-encoded Sionna-decoded bits of ESCNN or LMMSE after scoring)")
     elif weights_track_mode == 'ekfrb':
         # No commas (see above).
+        calib_note = (", training directly on scored slots before scoring (no CRC: ekfi measurement on the LDPC output "
+                      f"bits with |LLR| > {float(getattr(conf, 'escnn_ekf_rb_thr', 5.0)):g})")
+    elif weights_track_mode == 'ekfrbht':
+        # No commas (see above).
         calib_note = (", training directly on scored slots (CRC pass on ESCNN or LMMSE: ekfi measurement on the "
                       "re-encoded bits; no CRC pass: on the LDPC output bits with |LLR| > "
-                      f"{float(getattr(conf, 'escnn_ekf_rb_thr', 5.0)):g})")
+                      f"{float(getattr(conf, 'escnn_ekf_rb_thr', 5.0)):g}; then re-decode)")
     elif weights_track_mode == 'ekfht':
         # No commas (see above).
         calib_note = (", training directly on scored slots (CRC pass on ESCNN or LMMSE: ekfi measurement "
